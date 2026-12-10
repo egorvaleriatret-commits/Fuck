@@ -1,0 +1,4102 @@
+local SHOW_INTRO = true
+local ICON = "rbxassetid://10734975692"
+local BRUTE = { 58, -58, 86, -86, 0 }
+local SWEEP = { 0, 30, -30, 45, -45, 58, -58, 72, -72, 86, -86 }
+local WB_HITBOXES = { "head", "chest", "pelvis" }
+local HIT_IMAGES = {
+    "rbxassetid://6998030202", "rbxassetid://11102622954", "rbxassetid://9776220896",
+    "rbxassetid://6998152591", "rbxassetid://6998030955", "rbxassetid://7284437208",
+    "rbxassetid://12316920007", "rbxassetid://6449528328",
+}
+
+local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
+
+local sw, sh = render.screen_size()
+
+local function clampN(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+local function norm(a)
+    return (a + 180) % 360 - 180
+end
+
+local function sgn(v)
+    if v >= 0 then return 1 end
+    return -1
+end
+
+local function angDist(a, b)
+    return math.abs(norm(a - b))
+end
+
+local function yawVec(deg)
+    local r = math.rad(deg)
+    return Vector3.new(math.sin(r), 0, math.cos(r))
+end
+
+local function bucket(a)
+    return math.floor(a / 10 + 0.5)
+end
+
+local function lp()
+    return entity.get_local_player()
+end
+
+local function alive(p)
+    return p ~= nil and entity.is_alive(p)
+end
+
+local K = {}
+local ENM = { tick = -1, list = {}, anyTick = -1, any = false }
+local HBC = { tick = -1, map = {} }
+
+local function getEnemies()
+    local tc = globals.tickcount()
+    if ENM.tick ~= tc then
+        ENM.tick = tc
+        local ok, list = pcall(entity.get_enemies)
+        if ok and type(list) == "table" then
+            ENM.list = list
+        else
+            ENM.list = {}
+        end
+    end
+    return ENM.list
+end
+
+local function hitboxPos(p, name)
+    if p == lp() then
+        return entity.get_player_hitbox_position(p, name)
+    end
+    local tc = globals.tickcount()
+    if HBC.tick ~= tc then
+        HBC.tick = tc
+        HBC.map = {}
+    end
+    local row = HBC.map[p]
+    if not row then
+        row = {}
+        HBC.map[p] = row
+    end
+    local v = row[name]
+    if v == nil then
+        v = entity.get_player_hitbox_position(p, name) or false
+        row[name] = v
+    end
+    return v or nil
+end
+
+K.anyEnemy = function()
+    local tc = globals.tickcount()
+    if ENM.anyTick ~= tc then
+        ENM.anyTick = tc
+        ENM.any = false
+        for _, e in ipairs(getEnemies()) do
+            if alive(e) then
+                ENM.any = true
+                break
+            end
+        end
+    end
+    return ENM.any
+end
+
+K.sorted = function(eye)
+    local out = {}
+    for _, e in ipairs(getEnemies()) do
+        if alive(e) then
+            local pos = entity.get_player_position(e)
+            out[#out + 1] = { e = e, d = pos and (pos - eye).Magnitude or 1e9 }
+        end
+    end
+    table.sort(out, function(a, b) return a.d < b.d end)
+    local list = {}
+    for i = 1, #out do
+        list[i] = out[i].e
+    end
+    return list
+end
+
+local function kbOn(h)
+    local v = h:get()
+    if type(v) == "boolean" then return v end
+    if type(v) == "string" and v ~= "" then return input.is_key_down(v) end
+    return false
+end
+
+local function eyePos()
+    local ok, v = pcall(function() return client.eye_position() end)
+    if ok and v then return v end
+    local me = lp()
+    if me then
+        local ok2, h = pcall(entity.get_player_hitbox_position, me, "head")
+        if ok2 then return h end
+    end
+    return nil
+end
+
+local function dmgInfo(from, p, hitbox)
+    local ok, d, wb, walls = pcall(rage.get_damage, from, p, hitbox)
+    if ok and type(d) == "number" then return d, wb == true, walls or 0 end
+    return 0, false, 0
+end
+
+local function dmgTo(from, p, hitbox)
+    local d = dmgInfo(from, p, hitbox)
+    return d
+end
+
+local function clear(from, to, who)
+    local frac, ent = trace.line(from, to)
+    if frac >= 0.99 then return true end
+    if ent ~= nil and who ~= nil then
+        if ent == who then return true end
+        local s = entity.get_player_slot(who)
+        if s ~= nil and ent == s then return true end
+        local ok, ch = pcall(function() return who.Character end)
+        if ok and ch ~= nil and ent == ch then return true end
+    end
+    return false
+end
+
+local function hum()
+    local p = lp()
+    local c = p and p.Character
+    if not c then return nil end
+    return c:FindFirstChildOfClass("Humanoid")
+end
+
+local function rootPart()
+    local p = lp()
+    local c = p and p.Character
+    if not c then return nil end
+    return c:FindFirstChild("HumanoidRootPart")
+end
+
+local function isScout()
+    local w = weapon.get_active()
+    return w ~= nil and (w.id == "Scout" or w.name == "SSG 08")
+end
+
+local function predictEye(eye, ticks)
+    if not eye or ticks <= 0 then return nil end
+    local me = lp()
+    if not me then return nil end
+    local ok, fut = pcall(movement.predict_position, me, ticks)
+    if not ok or not fut then return nil end
+    local now = entity.get_player_position(me)
+    if not now then return nil end
+    return eye + (fut - now)
+end
+
+local S = { stopped = false, walk = 16, lagOff = false, aaWas = false, resWas = false,
+            hbWas = false, fhWas = false, wasDead = true, hp = 100, holdTo = -100 }
+local A = { inv = false, lastFlip = 0, phase = 0, nextHold = 0, mod = nil, reactUntil = 0,
+            shiftLast = -100, nmPresent = false, def = false, ovr = false, manual = nil,
+            owner = "AA", jdir = false, jnext = 0, spin = 0, five = 0, wasShift = false, flipInv = false }
+local T = { on = false, who = nil, last = -100 }
+local IQ = { target = nil, last = -100, dtLast = -100 }
+local ADT = { last = -100 }
+local NM = { last = -1000 }
+local UW = { holdTo = -100, scan = -100, last = -100, active = false, live = false, target = nil }
+local FG = { list = {}, evading = false, last = -100, words = {}, wordsKey = nil, dirty = false, scanning = false, started = false }
+local GH = { on = false, phase = 0 }
+local FS = { yaw = nil, tick = -100 }
+local LB = { target = 0, side = false, phase = false }
+local DTA = { state = 0, was = false, since = 0, last = 0, side = false }
+local PN = { active = false, tick = -100, cache = false }
+local PK = { origin = nil, was = false, ret = false }
+local FB = { baim = false, safe = false }
+local HSND = { key = "" }
+local PRIO = { tick = -100 }
+local R = {}
+local RG = { md = nil, hc = nil }
+local H = { img = nil, t = -100 }
+local C = { key = "" }
+local HT = {}
+local I = {}
+
+local ERR = { seen = {}, count = 0 }
+local PF = { t = {} }
+local GR = {}
+local NAMEDB = {}
+
+K.mute = {}
+
+local function safe(name, fn, ...)
+    local t0 = globals.realtime()
+    local mu = K.mute[name]
+    if mu and t0 < mu.untilT then return nil end
+    local ok, res = pcall(fn, ...)
+    local dt = (globals.realtime() - t0) * 1000
+    PF.t[name] = (PF.t[name] or dt) * 0.9 + dt * 0.1
+    if ok then
+        if mu and mu.n > 0 and t0 - mu.last > 5 then mu.n = 0 end
+        return res
+    end
+    ERR.count = ERR.count + 1
+    if not ERR.seen[name] then
+        ERR.seen[name] = true
+        pcall(client.log, "[gpt.win] module error [" .. name .. "]: " .. tostring(res))
+    end
+    if not mu then
+        mu = { n = 0, last = t0, untilT = 0 }
+        K.mute[name] = mu
+    end
+    if t0 - mu.last > 5 then mu.n = 0 end
+    mu.n = mu.n + 1
+    mu.last = t0
+    if mu.n >= 30 then
+        mu.untilT = t0 + 3
+        mu.n = 0
+    end
+    return nil
+end
+
+do
+    local okL, d = pcall(database.read, "gptwin_learn")
+    if okL and type(d) == "table" then
+        if type(d.gr) == "table" then GR = d.gr end
+        if type(d.names) == "table" then NAMEDB = d.names end
+    end
+end
+
+local function stateOf(slot)
+    local st = R[slot]
+    if not st then
+        st = { miss = 0, stage = 1, mem = {}, memN = {}, lastOff = 0, lastState = "Stand",
+               smart = false, smartTick = -100, nm = false, hist = {}, sampTick = -100,
+               jit = 0, free = 0, freeTick = -100, bad = {}, fired = {}, firedN = 0,
+               stat = {}, rstat = {}, par = {}, lastHit = nil, lastMiss = nil, conf = 100, reason = "-",
+               sgn = {}, class = "unknown", period = nil, mag = 58, named = false, name = nil }
+        R[slot] = st
+    end
+    return st
+end
+
+local function zeroVel()
+    local r = rootPart()
+    if r then
+        local v = r.AssemblyLinearVelocity
+        if math.abs(v.X) > 0.05 or math.abs(v.Z) > 0.05 then
+            r.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+        end
+    end
+end
+
+local function stopOn()
+    local h = hum()
+    if h and not S.stopped then
+        local w = h.WalkSpeed
+        if w and w > 0 then S.walk = w end
+        h.WalkSpeed = 0
+        S.stopped = true
+    end
+    if S.stopped then zeroVel() end
+end
+
+local function stopOff()
+    if S.stopped then
+        local h = hum()
+        if h then h.WalkSpeed = S.walk end
+        S.stopped = false
+    end
+end
+
+local wmBg = Drawing.new("Square")
+wmBg.Size = Vector2.new(150, 18)
+wmBg.Position = Vector2.new(12, 100)
+wmBg.Color = Color3.fromRGB(255, 105, 180)
+wmBg.Filled = true
+wmBg.Rounding = 4
+wmBg.Transparency = 0.6
+wmBg.Visible = true
+
+local wmText = Drawing.new("Text")
+wmText.Text = "femboy gpt win 🖤"
+wmText.Size = 11
+wmText.Position = Vector2.new(20, 102)
+wmText.Color = Color3.fromRGB(255, 255, 255)
+wmText.Outline = true
+wmText.OutlineColor = Color3.fromRGB(0, 0, 0)
+wmText.Visible = true
+
+local indBg = Drawing.new("Square")
+indBg.Size = Vector2.new(130, 46)
+indBg.Position = Vector2.new(12, 125)
+indBg.Color = Color3.fromRGB(20, 20, 25)
+indBg.Filled = true
+indBg.Rounding = 6
+indBg.Transparency = 0.6
+indBg.Visible = false
+
+local indText = Drawing.new("Text")
+indText.Size = 13
+indText.Position = Vector2.new(20, 132)
+indText.Color = Color3.fromRGB(255, 255, 255)
+indText.Outline = true
+indText.OutlineColor = Color3.fromRGB(0, 0, 0)
+indText.Visible = false
+
+if SHOW_INTRO then
+    I.bg = Drawing.new("Square")
+    I.bg.Size = Vector2.new(sw, sh)
+    I.bg.Position = Vector2.new(0, 0)
+    I.bg.Color = Color3.fromRGB(0, 0, 0)
+    I.bg.Transparency = 0.5
+    I.bg.Filled = true
+    I.bg.Visible = true
+
+    I.text = Drawing.new("Text")
+    I.text.Text = ""
+    I.text.Size = 40
+    I.text.Center = true
+    I.text.Outline = true
+    I.text.OutlineColor = Color3.fromRGB(0, 0, 0)
+    I.text.Color = Color3.fromRGB(255, 105, 180)
+    I.text.Transparency = 1
+    I.text.Visible = true
+    I.text.Position = Vector2.new(sw / 2, sh / 2 - 50)
+
+    task.spawn(function()
+        local text = "FEMBOY GPT WIN"
+        for i = 1, #text do
+            if not I.text then return end
+            I.text.Text = string.sub(text, 1, i)
+            task.wait(0.06)
+        end
+        task.wait(0.8)
+        for i = 1, 20 do
+            if not I.text then return end
+            I.text.Transparency = 1 - (i / 20)
+            I.bg.Transparency = 0.5 * (1 - (i / 20))
+            task.wait(0.03)
+        end
+        if I.text then I.text:Remove(); I.text = nil end
+        if I.bg then I.bg:Remove(); I.bg = nil end
+    end)
+end
+
+local UI = {}
+local applyPreset = nil
+local saveCfg = nil
+local loadCfg = nil
+local resetAll = nil
+
+local tR = menu.new_tab("gpt.win Rage", ICON)
+local tA = menu.new_tab("gpt.win AA", ICON)
+local tS = menu.new_tab("gpt.win Resolver", ICON)
+local tE = menu.new_tab("gpt.win Exploits", ICON)
+
+local sIq = tR:new_section("Instant Stop", "Left")
+UI.iqOn = sIq:new_toggle("Instant Stop on Lethal", true)
+UI.iqDt = sIq:new_toggle("Counter DT on Lethal", true)
+UI.autoStop = sIq:new_toggle("Auto Peek Stop on Visible Target", true)
+UI.stopHold = sIq:new_slider("Sticky Stop Hold", 0, 32, 6, 0, "t")
+UI.earlyStop = sIq:new_slider("Early Stop Predict", 0, 8, 3, 0, "t")
+sIq:new_button("Restore Move", function() stopOff() end)
+
+local sFh = tR:new_section("Force Hit", "Left")
+UI.fhOn = sFh:new_toggle("Enable Force Hit", false)
+UI.fhKey = sFh:new_keybind("Force Hit Key", "Hold", "F")
+UI.fhAngle = sFh:new_slider("Yaw Force", -180, 180, 180, 0, "°")
+
+local sDt = tR:new_section("Auto DoubleTap", "Right")
+UI.autoDt = sDt:new_toggle("Auto DoubleTap", false)
+UI.autoDtKey = sDt:new_keybind("AutoDT Key", "Always", "T")
+UI.autoDtGap = sDt:new_slider("Min Gap", 2, 32, 2, 0, "t")
+
+local sJs = tR:new_section("Jump Scout", "Right")
+UI.jsOn = sJs:new_toggle("Jump Scout (air hitchance)", true)
+UI.jsHC = sJs:new_slider("Air Hitchance", 1, 100, 45, 0, "%")
+
+local sEx = tR:new_section("Extra", "Right")
+UI.tagOn = sEx:new_toggle("Enable Clantag", true)
+UI.tagText = sEx:new_textbox("Clantag text", "gptwin", "gptwin")
+UI.tagAnim = sEx:new_combobox("Clantag animation", { "Static", "Marquee", "Typewriter" }, "Static")
+
+local sCf = tR:new_section("Config", "Right")
+UI.cfgSlot = sCf:new_combobox("Config Slot", { "1", "2", "3", "4", "5" }, "1")
+UI.autoCfg = sCf:new_toggle("Auto Save/Load Config Slot", false)
+UI.autoSave = sCf:new_toggle("Periodic Auto-Save", false)
+UI.autoSaveInt = sCf:new_slider("Auto-Save Interval", 30, 600, 120, 0, "s")
+sCf:new_button("Save Config", function() if saveCfg then saveCfg() end end)
+sCf:new_button("Load Config", function() if loadCfg then loadCfg() end end)
+sCf:new_button("Reset All", function() if resetAll then resetAll() end end)
+
+local sAc = tA:new_section("God Mode AA", "Left")
+UI.aaOn = sAc:new_toggle("Enable Lua AA", true)
+UI.preset = sAc:new_combobox("Preset", { "Default", "Aggressive", "Defensive", "Low delta", "Unpredictable", "Freestanding" }, "Default", function(v)
+    if applyPreset then applyPreset(v) end
+end)
+UI.yawBase = sAc:new_combobox("Yaw Base", { "Menu", "Backward", "Sideways", "Forward", "Custom" }, "Menu")
+UI.yawCustom = sAc:new_slider("Custom Yaw", -180, 180, 180, 0, "°")
+UI.pitch = sAc:new_combobox("Pitch", { "Menu", "Down", "Up", "Zero", "Random", "Fake Up", "Fake Zero" }, "Fake Zero")
+UI.desync = sAc:new_slider("Desync Limit", 30, 86, 86, 0, "°")
+UI.sideMode = sAc:new_combobox("Side Mode", { "Static", "Jitter", "Random", "Drift", "LBY", "Phase", "Per Shift" }, "Random")
+UI.invertKey = sAc:new_keybind("Invert Key (Static)", "Toggle", "V")
+UI.jitterTicks = sAc:new_slider("Side Flip Interval", 1, 16, 2, 0, "t")
+UI.driftAmp = sAc:new_slider("Smooth Drift Amplitude", 0, 45, 15, 0, "°")
+UI.yawMod = sAc:new_combobox("Yaw Modifier", { "None", "Spin", "3-Way", "5-Way", "Sway", "Light Speed" }, "None")
+UI.ext = sAc:new_slider("Extended Angles (0 = menu)", -100, 100, 0, 0, "%")
+UI.fakePitchAngle = sAc:new_slider("Fake Pitch Angle (0 = menu)", -20, 20, 0, 0, "°")
+
+local sJt = tA:new_section("Jitter", "Left")
+UI.jitMode = sJt:new_combobox("Jitter Mode", { "Off", "Tick Jitter", "Irregular", "Desync-Synced", "Spin", "Random", "5-Way" }, "Off")
+UI.jitAmt = sJt:new_slider("Jitter Amount", 0, 180, 60, 0, "°")
+UI.jitSpin = sJt:new_slider("Spin Speed", 1, 720, 200, 0, "°/s")
+UI.lbyMin = sJt:new_slider("LBY Interval Min", 30, 400, 60, 0, "ms")
+UI.lbyMax = sJt:new_slider("LBY Interval Max", 30, 500, 250, 0, "ms")
+
+local sDs = tA:new_section("Desync Engine", "Left")
+UI.dsOn = sDs:new_toggle("Desync Engine", true)
+UI.dsMode = sDs:new_combobox("Desync Mode", { "Chaos Mix", "Pendulum", "Fibonacci", "Breathing", "Anti-Brute", "LBY Break", "Asymmetric" }, "Chaos Mix")
+UI.dsMin = sDs:new_slider("Min Limit", 10, 86, 24, 0, "°")
+UI.dsMax = sDs:new_slider("Max Limit", 10, 86, 86, 0, "°")
+UI.dsSpeed = sDs:new_slider("Wave Speed", 1, 20, 6, 0, "")
+UI.dsMixTime = sDs:new_slider("Chaos Mix Switch", 1, 10, 3, 0, "s")
+UI.dsUnchoke = sDs:new_toggle("Unchoke On Flip", true)
+UI.dsRoll = sDs:new_toggle("Synced Extended Roll", true)
+UI.dsRollAmt = sDs:new_slider("Roll Amount", 0, 100, 55, 0, "%")
+UI.dsProf = sDs:new_toggle("Movement Profiles", true)
+UI.dsMoveMax = sDs:new_slider("Max Limit Moving", 10, 86, 72, 0, "°")
+UI.dsAirMax = sDs:new_slider("Max Limit In Air", 10, 86, 58, 0, "°")
+UI.dsDuckMax = sDs:new_slider("Max Limit Ducking", 10, 86, 80, 0, "°")
+UI.dsMoveSpeed = sDs:new_slider("Wave Speed Moving", 1, 20, 9, 0, "")
+
+local sFl = tA:new_section("Fake Lag", "Left")
+UI.lag = sFl:new_toggle("Fake Lag", true)
+UI.lagLimit = sFl:new_slider("Choke Limit", 0, 14, 14, 0, "t")
+UI.lagVar = sFl:new_slider("Variability", 0, 100, 0, 0, "%")
+UI.adaptLag = sFl:new_toggle("Adaptive Choke (by movement state)", true)
+UI.lagStand = sFl:new_slider("Choke Standing", 0, 14, 8, 0, "t")
+UI.lagMove = sFl:new_slider("Choke Moving", 0, 14, 14, 0, "t")
+UI.lagAir = sFl:new_slider("Choke In Air", 0, 14, 14, 0, "t")
+UI.idleLag = sFl:new_toggle("Disable Lag With No Enemies", true)
+
+local sFs = tA:new_section("Freestanding", "Left")
+UI.fsOn = sFs:new_toggle("Enable Freestanding", false)
+UI.fsKey = sFs:new_keybind("Freestanding Key", "Hold", "B")
+UI.fsRadius = sFs:new_slider("Threat Radius", 100, 2000, 800, 0, " st")
+UI.fsSteps = sFs:new_slider("Yaw Steps", 5, 45, 20, 0, "°")
+UI.fsNear = sFs:new_toggle("Prefer Near Cover", true)
+
+local sMn = tA:new_section("Manual AA", "Left")
+UI.manOn = sMn:new_toggle("Manual AA", false)
+UI.manL = sMn:new_keybind("Manual Left", "Hold", "X")
+UI.manR = sMn:new_keybind("Manual Right", "Hold", "C")
+UI.manB = sMn:new_keybind("Manual Back", "Hold", "N")
+
+local sDf = tA:new_section("Defensive / Anti-Miss", "Right")
+UI.defensive = sDf:new_toggle("Defensive AA (on threat)", true)
+UI.defPeriod = sDf:new_slider("Flick Every", 2, 14, 6, 0, "t")
+UI.defShift = sDf:new_toggle("Defensive Tickbase Shift", false)
+UI.reactive = sDf:new_toggle("Reactive on Damage", true)
+UI.reactHold = sDf:new_slider("Reactive Hold", 8, 128, 32, 0, "t")
+UI.threatRange = sDf:new_slider("Threat Range", 50, 1000, 300, 0, " st")
+UI.antiMiss = sDf:new_toggle("Anti-Miss", true)
+UI.antiMissKey = sDf:new_keybind("Anti-Miss Key", "Always", "H")
+UI.amSwing = sDf:new_slider("Anti-Miss Yaw Swing", 0, 180, 45, 0, "°")
+UI.amUnchoke = sDf:new_slider("Anti-Miss Unchoke Every", 1, 14, 3, 0, "t")
+UI.survOn = sDf:new_toggle("Survival Mode (low HP)", true)
+UI.survHp = sDf:new_slider("Survival HP", 5, 100, 35, 0, "")
+UI.survVar = sDf:new_slider("Survival Lag Variability", 0, 100, 60, 0, "%")
+UI.survFlick = sDf:new_slider("Survival Flick Every", 2, 12, 4, 0, "t")
+
+local sPn = tA:new_section("Panic Mode", "Right")
+UI.panicOn = sPn:new_toggle("Panic Mode", true)
+UI.panicAim = sPn:new_toggle("Aim Check (enemy looks at you)", true)
+UI.panicCone = sPn:new_slider("Panic Cone", 5, 90, 30, 0, "°")
+UI.panicExt = sPn:new_slider("Panic Body Lean", 0, 100, 60, 0, "%")
+UI.panicUnchoke = sPn:new_toggle("Panic Unchoke", true)
+
+local sDd = tA:new_section("DT Defense", "Right")
+UI.dtdOn = sDd:new_toggle("Defensive DT", false)
+UI.dtdKey = sDd:new_keybind("Defensive DT Key", "Always", "J")
+UI.dtdPattern = sDd:new_combobox("DT Pattern", { "Alternate", "Random", "Left Only", "Right Only" }, "Alternate")
+UI.dtdPitch = sDd:new_slider("DT Pitch Flick", 0, 89, 89, 0, "°")
+UI.dtdYaw = sDd:new_slider("DT Yaw Flick", 0, 180, 120, 0, "°")
+UI.dtdInt = sDd:new_slider("DT Flick Interval", 0, 200, 30, 0, "ms")
+UI.dtdUnchoke = sDd:new_toggle("DT Unchoke On Shift End", true)
+
+local sCh = tA:new_section("Chaos AA", "Right")
+UI.chaos = sCh:new_toggle("Chaos AA", false)
+UI.chaosChoke = sCh:new_slider("Chaos Choke", 1, 14, 14, 0, "t")
+UI.chaosJitter = sCh:new_slider("Chaos Yaw Jitter", 0, 180, 60, 0, "°")
+UI.pixelShift = sCh:new_toggle("Pixel Shift (moves your character)", false)
+UI.pixelMag = sCh:new_slider("Pixel Shift Size", 0.02, 0.5, 0.1, 2, "")
+
+local sRs = tS:new_section("Resolver v4", "Left")
+UI.resOn = sRs:new_toggle("Enable Resolver", true)
+UI.resMode = sRs:new_combobox("Mode", { "Stock", "Animstate", "Brute", "Custom gpt win", "Anti-Nightmare" }, "Custom gpt win")
+UI.baimAfter = sRs:new_slider("Body After Misses", 1, 5, 2, 0, " misses")
+UI.smartBaim = sRs:new_toggle("Smart BAim (lethal on body)", true)
+UI.stateMem = sRs:new_toggle("State Memory", true)
+UI.lbyPrio = sRs:new_toggle("LBY Priority (standing)", true)
+UI.safePeek = sRs:new_toggle("Safe Peek (freestanding side hint)", true)
+UI.jitDetect = sRs:new_toggle("Jitter Detection", true)
+UI.jitLimit = sRs:new_slider("Jitter Threshold", 20, 120, 55, 0, "°")
+UI.banTime = sRs:new_slider("Missed Angle Penalty Time", 1, 10, 4, 0, "s")
+UI.forcePitch = sRs:new_toggle("Force Enemy Pitch Down", false)
+UI.noOcc = sRs:new_toggle("No-Occlusion (release baim behind walls)", true)
+UI.scanHB = sRs:new_toggle("Scan Head/Chest/Pelvis", false)
+UI.autoPitch = sRs:new_toggle("Auto Pitch Cycle (after 2 misses)", true)
+
+local sLr = tS:new_section("Learning", "Left")
+UI.learn = sLr:new_toggle("Learn From Hits/Misses", true)
+UI.learnRate = sLr:new_slider("Learn Rate", 1, 100, 35, 0, "%")
+UI.minConf = sLr:new_slider("Min Confidence", 0, 100, 40, 0, "%")
+UI.lbyW = sLr:new_slider("LBY Prior Weight", 0, 100, 60, 0, "%")
+UI.visW = sLr:new_slider("Visual Weight", 0, 100, 40, 0, "%")
+UI.aggr = sLr:new_toggle("Aggressive Sweep", false)
+UI.resHud = sLr:new_toggle("Resolver HUD (over enemies)", true)
+UI.dbgOn = sLr:new_toggle("Resolver Debug Candidates", false)
+sLr:new_button("Reset Learning", function()
+    for k in pairs(R) do R[k] = nil end
+    print("[gpt.win] resolver learning reset")
+end)
+
+local sNm = tS:new_section("Anti-Nightmare", "Right")
+UI.nmKey = sNm:new_textbox("Keyword in clantag/name", "nightmare", "nightmare")
+UI.nmRes = sNm:new_toggle("Nightmare Resolver Profile", true)
+UI.nmAA = sNm:new_toggle("Defensive AA vs Nightmare", true)
+
+local sV5 = tS:new_section("Resolver v5", "Right")
+UI.v5On = sV5:new_toggle("Resolver v5 Engine", true)
+UI.v5Markov = sV5:new_toggle("Pattern Predictor (Markov)", true)
+UI.v5Lby = sV5:new_toggle("LBY Timer Tracker", true)
+UI.v5Vel = sV5:new_toggle("Strafe Acceleration Solver", true)
+UI.v5Spin = sV5:new_toggle("Spin / Flick Detector", true)
+UI.v5Vote = sV5:new_toggle("Ensemble Voting", true)
+UI.v5Lock = sV5:new_toggle("Hit Streak Lock", true)
+UI.v5Ladder = sV5:new_toggle("Adaptive Miss Ladder", true)
+UI.v5Step = sV5:new_slider("Fallback Sweep Step", 10, 45, 22, 0, "°")
+UI.v5Decay = sV5:new_slider("Memory Decay", 5, 120, 40, 0, "s")
+UI.v5Peek = sV5:new_toggle("Fresh Peek Safety", true)
+UI.v5Pitch = sV5:new_toggle("Adaptive Pitch Solver", true)
+UI.v5Hb = sV5:new_toggle("Hitbox Fallback After 3 Misses", true)
+UI.v5Lod = sV5:new_toggle("Distance LOD (performance)", true)
+UI.v5LodDist = sV5:new_slider("LOD Distance", 100, 600, 260, 0, " st")
+UI.v5PeekTicks = sV5:new_slider("Fresh Peek Window", 2, 24, 8, 0, "t")
+
+do
+    local sRp = tS:new_section("Resolver Tuning", "Left")
+    UI.resPreset = sRp:new_combobox("Resolver Preset", { "Balanced", "Aggressive", "Safe", "Jitter Hunter", "Brute Focus" }, "Balanced", function(v)
+        if K.applyResPreset then K.applyResPreset(v) end
+    end)
+    UI.tunerOn = sRp:new_toggle("Auto Tuner (adapts to accuracy)", true)
+    UI.tunerWindow = sRp:new_slider("Tuner Window", 6, 30, 12, 0, " shots")
+    UI.tunerLow = sRp:new_slider("Raise Effort Below", 10, 60, 35, 0, "%")
+    UI.tunerHigh = sRp:new_slider("Relax Effort Above", 40, 95, 70, 0, "%")
+    sRp:new_button("Dump Resolver State", function()
+        if K.dump then K.dump() end
+    end)
+end
+
+local sUw = tE:new_section("Ultra Wallbang", "Left")
+UI.uwOn = sUw:new_toggle("Ultra Wallbang", true)
+UI.uwKey = sUw:new_keybind("Ultra Wallbang Key", "Always", "G")
+UI.uwMin = sUw:new_slider("Wallbang Min Damage", 1, 100, 1, 0, "")
+UI.uwHC = sUw:new_slider("Wallbang Hitchance", 1, 100, 20, 0, "%")
+UI.uwHold = sUw:new_slider("Freeze Hold", 1, 48, 14, 0, "t")
+UI.uwShift = sUw:new_toggle("Force DT Shift on Wallbang", true)
+UI.uwPredict = sUw:new_slider("Peek Predict Ticks", 0, 16, 6, 0, "t")
+UI.uwArm = sUw:new_slider("Arm Stop Ticks", 0, 8, 4, 0, "t")
+
+local sFg = tE:new_section("Anti-Fire (Molotov)", "Left")
+UI.fgOn = sFg:new_toggle("Anti-Fire", true)
+UI.fgWords = sFg:new_textbox("Hazard keywords", "molotov,inferno,flames,incendiary", "molotov,inferno,flames,incendiary")
+UI.fgRadius = sFg:new_slider("Danger Radius", 4, 40, 14, 0, " st")
+UI.fgMode = sFg:new_combobox("Evade Mode", { "Push Out", "Teleport Out" }, "Push Out")
+UI.fgSpeed = sFg:new_slider("Push Speed", 16, 80, 40, 0, "")
+
+local sGh = tE:new_section("Ghost Mode", "Right")
+UI.ghOn = sGh:new_toggle("Ghost Mode", false)
+UI.ghKey = sGh:new_keybind("Ghost Key", "Hold", "Z")
+UI.ghChoke = sGh:new_slider("Ghost Choke", 2, 14, 14, 0, "t")
+UI.ghFlush = sGh:new_slider("Ghost Flush Every", 2, 28, 12, 0, "t")
+UI.ghSway = sGh:new_slider("Ghost Sway", 0, 0.4, 0.06, 2, "")
+
+local sEt = tE:new_section("Exploits", "Right")
+UI.chokeTp = sEt:new_toggle("Choke Teleport", false)
+UI.chokeTpTicks = sEt:new_slider("Teleport Every", 4, 28, 14, 0, "t")
+
+local sHv = tE:new_section("Visuals", "Right")
+UI.hitOn = sHv:new_toggle("Enable Hit Images", false)
+UI.hitDur = sHv:new_slider("Duration", 0.1, 1.0, 0.4, 1, "s")
+UI.indOn = sHv:new_toggle("Indicators", true)
+UI.wmOn = sHv:new_toggle("Watermark", true)
+UI.kbOn = sHv:new_toggle("Keybind List", true)
+UI.perfOn = sHv:new_toggle("Performance HUD", false)
+UI.statOn = sHv:new_toggle("Statistics Panel", true)
+UI.roundNote = sHv:new_toggle("Round Summary Notification", true)
+UI.logHud = sHv:new_toggle("On-screen Shot Log", true)
+UI.logMax = sHv:new_slider("Shot Log Lines", 2, 10, 6, 0, "")
+UI.logTime = sHv:new_slider("Shot Log Time", 2, 15, 6, 0, "s")
+sHv:new_button("Reset Statistics", function()
+    K.stat.hits = 0
+    K.stat.misses = 0
+    K.stat.byMiss = {}
+    K.stat.log = {}
+    print("[gpt.win] statistics reset")
+end)
+
+local sOv = tR:new_section("Overrides", "Left")
+UI.fbOn = sOv:new_toggle("Force Body Aim Key", true)
+UI.fbKey = sOv:new_keybind("Force Body Aim", "Hold", "Y")
+UI.fsafeOn = sOv:new_toggle("Force Safe Point Key", true)
+UI.fsafeKey = sOv:new_keybind("Force Safe Point", "Hold", "U")
+UI.mdOn = sOv:new_toggle("Min Damage Override", false)
+UI.mdKey = sOv:new_keybind("Min Damage Key", "Hold", "M")
+UI.mdVal = sOv:new_slider("Override Damage", 1, 100, 10, 0, "")
+UI.killOn = sOv:new_toggle("Panic Off Key (release all overrides)", true)
+UI.killKey = sOv:new_keybind("Panic Off", "Hold", "O")
+UI.prioOn = sOv:new_toggle("Priority: Lowest HP Target", false)
+
+do
+    local sSr = tR:new_section("Smart Rage", "Left")
+    UI.amdOn = sSr:new_toggle("Adaptive Min Damage (HP aware)", false)
+    UI.amdMax = sSr:new_slider("Adaptive Max Damage", 1, 100, 80, 0, "")
+    UI.dhcOn = sSr:new_toggle("Distance Hitchance", false)
+    UI.dhcNear = sSr:new_slider("Close Range Hitchance", 1, 100, 35, 0, "%")
+    UI.dhcFar = sSr:new_slider("Far Range Hitchance", 1, 100, 70, 0, "%")
+    UI.dhcRange = sSr:new_slider("Far Range Distance", 30, 400, 120, 0, " st")
+    UI.wpOn = sSr:new_toggle("Weapon Profiles", false)
+    UI.wpSniperMd = sSr:new_slider("Sniper Min Damage", 1, 100, 60, 0, "")
+    UI.wpSniperHc = sSr:new_slider("Sniper Hitchance", 1, 100, 65, 0, "%")
+    UI.wpPistolMd = sSr:new_slider("Pistol Min Damage", 1, 100, 30, 0, "")
+    UI.wpPistolHc = sSr:new_slider("Pistol Hitchance", 1, 100, 55, 0, "%")
+end
+
+local sSt = tE:new_section("Shot Tricks", "Left")
+UI.hsOn = sSt:new_toggle("Hide Shots", false)
+UI.hsTicks = sSt:new_slider("Hide Shots Ticks", 2, 14, 8, 0, "t")
+UI.shotFlip = sSt:new_toggle("Flip Desync After Shot", true)
+UI.peekOn = sSt:new_toggle("Auto Peek Return", false)
+UI.peekKey = sSt:new_keybind("Auto Peek Key", "Hold", "K")
+UI.peekSpeed = sSt:new_slider("Return Speed", 0.1, 1, 0.5, 2, "")
+UI.peekUnchoke = sSt:new_toggle("Unchoke On Visible Target", false)
+
+local sLc = tE:new_section("LC / Teleport", "Right")
+UI.lcOn = sLc:new_toggle("Break LC While Moving", false)
+UI.lcSpeed = sLc:new_slider("Min Speed", 5, 40, 14, 0, "")
+UI.lcTicks = sLc:new_slider("Teleport Every", 2, 24, 8, 0, "t")
+UI.ptOn = sLc:new_toggle("Panic Teleport (low HP)", false)
+UI.ptHp = sLc:new_slider("Panic HP", 5, 100, 40, 0, "")
+UI.ptTicks = sLc:new_slider("Panic Teleport Every", 2, 24, 6, 0, "t")
+
+local sMs = tE:new_section("Misc", "Right")
+UI.hsndOn = sMs:new_toggle("Custom Hitsound", false)
+UI.hsnd = sMs:new_combobox("Hitsound", { "skeet", "neverlose", "bell", "bubble", "pop", "ding", "sparkle", "laser", "bip", "punch", "crack", "bite", "bonk", "arcade", "metallic", "zap", "click", "coin", "glass", "retro", "hit", "fatality" }, "skeet")
+UI.logOn = sMs:new_toggle("Shot Logs", true)
+
+do
+    local sR6 = tS:new_section("Resolver v6", "Right")
+    UI.r6On = sR6:new_toggle("Resolver v6 Engine", true)
+    UI.r6Med = sR6:new_toggle("Median Desync Filter", true)
+    UI.r6Bias = sR6:new_toggle("Anim Bias Calibration", true)
+    UI.r6Flip = sR6:new_toggle("Shot-Flip Predictor (DT)", true)
+    UI.r6State = sR6:new_toggle("Per-State Family Stats", true)
+    UI.r6Duck = sR6:new_toggle("Duck Delta Correction", true)
+    UI.r6Choke = sR6:new_toggle("Enemy Choke Detector", true)
+    UI.r6Hb = sR6:new_toggle("Hitbox Accuracy Adapter", true)
+    UI.r6Calib = sR6:new_toggle("Confidence Calibration", true)
+    UI.r6Weight = sR6:new_slider("v6 Candidate Weight", 20, 150, 100, 0, "%")
+    UI.r6Win = sR6:new_slider("Median Window", 3, 9, 5, 0, " samples")
+    UI.r6Hbmin = sR6:new_slider("Hitbox Adapter Min Shots", 3, 12, 5, 0, "")
+
+    local sX = tE:new_section("Exploits+", "Left")
+    UI.xBurst = sX:new_toggle("Peek Defensive Burst", false)
+    UI.xBurstCd = sX:new_slider("Burst Cooldown", 1, 10, 3, 1, "s")
+    UI.xPulse = sX:new_toggle("DT Pulse (idle shift)", false)
+    UI.xPulseInt = sX:new_slider("Pulse Interval", 2, 20, 6, 0, "s")
+    UI.xAir = sX:new_toggle("Air Stop (scout)", false)
+    UI.xStrafe = sX:new_toggle("Micro-Strafe Jitter", false)
+    UI.xStrafeAmp = sX:new_slider("Strafe Jitter Angle", 5, 60, 25, 0, "°")
+    UI.xStrafeInt = sX:new_slider("Strafe Jitter Interval", 2, 24, 6, 0, "t")
+    UI.xJiggle = sX:new_toggle("Jiggle Peek Bait (on threat)", false)
+    UI.xJiggleInt = sX:new_slider("Jiggle Interval", 3, 24, 8, 0, "t")
+    UI.xJiggleSpeed = sX:new_slider("Jiggle Speed", 4, 30, 12, 0, "")
+    UI.xRetreat = sX:new_toggle("Auto Retreat (low HP)", false)
+    UI.xRetreatHp = sX:new_slider("Retreat HP", 5, 60, 30, 0, "")
+    UI.xRetreatSpeed = sX:new_slider("Retreat Speed", 16, 60, 30, 0, "")
+    UI.xSpread = sX:new_toggle("Spread Guard (stop after spread misses)", true)
+    UI.xSpreadHold = sX:new_slider("Spread Guard Hold", 4, 48, 20, 0, "t")
+
+    local sX2 = tE:new_section("AA Exploits", "Right")
+    UI.xRecharge = sX2:new_toggle("DT Recharge Manager", false)
+    UI.xRechargeLag = sX2:new_slider("Choke While Recharging", 0, 14, 2, 0, "t")
+    UI.xShotPitch = sX2:new_toggle("Pitch Flip After Shot", false)
+    UI.xShotTicks = sX2:new_slider("Pitch Flip Ticks", 2, 16, 6, 0, "t")
+    UI.xOverload = sX2:new_toggle("Desync Overload", false)
+    UI.xOverEvery = sX2:new_slider("Overload Every", 2, 32, 8, 0, "t")
+    UI.xShield = sX2:new_toggle("Jitter Shield on Threat", false)
+    UI.xShieldAmp = sX2:new_slider("Shield Yaw Amount", 5, 90, 40, 0, "°")
+    UI.xAutoFh = sX2:new_toggle("Auto Force Hit (low HP + misses)", false)
+    UI.xAutoFhMiss = sX2:new_slider("Auto FH Misses", 2, 8, 3, 0, "")
+    UI.xAutoFhHp = sX2:new_slider("Auto FH Max HP", 10, 100, 60, 0, "")
+end
+
+local PRESETS = {
+    Default = {
+        yawBase = "Menu", pitch = "Fake Zero", desync = 86, sideMode = "Random", jitMode = "Off", jitAmt = 0,
+        lag = true, lagLimit = 14, lagVar = 0, panicOn = true, panicCone = 30, panicExt = 60,
+        dtdOn = false, dtdPattern = "Alternate", dtdPitch = 89, dtdYaw = 120, dtdInt = 30, fsOn = false,
+    },
+    Aggressive = {
+        yawBase = "Backward", pitch = "Down", desync = 86, sideMode = "Random", jitMode = "Random", jitAmt = 120,
+        lag = true, lagLimit = 14, lagVar = 80, panicOn = true, panicCone = 30, panicExt = 70,
+        dtdOn = true, dtdPattern = "Random", dtdPitch = 89, dtdYaw = 160, dtdInt = 20, fsOn = false,
+    },
+    Defensive = {
+        yawBase = "Backward", pitch = "Fake Zero", desync = 58, sideMode = "Per Shift", jitMode = "Desync-Synced", jitAmt = 90,
+        lag = true, lagLimit = 10, lagVar = 60, panicOn = true, panicCone = 20, panicExt = 60,
+        dtdOn = true, dtdPattern = "Alternate", dtdPitch = 89, dtdYaw = 120, dtdInt = 35, fsOn = true,
+    },
+    ["Low delta"] = {
+        yawBase = "Backward", pitch = "Down", desync = 30, sideMode = "LBY", jitMode = "Irregular", jitAmt = 45,
+        lag = true, lagLimit = 6, lagVar = 40, panicOn = true, panicCone = 25, panicExt = 40,
+        dtdOn = false, dtdPattern = "Alternate", dtdPitch = 45, dtdYaw = 60, dtdInt = 50, fsOn = true,
+    },
+    Unpredictable = {
+        yawBase = "Sideways", pitch = "Fake Up", desync = 86, sideMode = "Phase", jitMode = "Random", jitAmt = 160,
+        lag = true, lagLimit = 12, lagVar = 100, panicOn = true, panicCone = 35, panicExt = 80,
+        dtdOn = true, dtdPattern = "Random", dtdPitch = 89, dtdYaw = 180, dtdInt = 15, fsOn = false,
+    },
+    Freestanding = {
+        yawBase = "Backward", pitch = "Fake Zero", desync = 86, sideMode = "Per Shift", jitMode = "Desync-Synced", jitAmt = 60,
+        lag = true, lagLimit = 10, lagVar = 60, panicOn = true, panicCone = 25, panicExt = 50,
+        dtdOn = true, dtdPattern = "Alternate", dtdPitch = 89, dtdYaw = 120, dtdInt = 35, fsOn = true,
+    },
+}
+
+local CFG_SKIP = {
+    fhKey = true, autoDtKey = true, invertKey = true, antiMissKey = true, uwKey = true, ghKey = true,
+    fsKey = true, manL = true, manR = true, manB = true, dtdKey = true, preset = true, cfgSlot = true,
+    fbKey = true, fsafeKey = true, mdKey = true, peekKey = true, resPreset = true, killKey = true,
+}
+
+local function syncClantag()
+    local want = ""
+    if UI.tagOn:get() then want = UI.tagText:get() or "" end
+    local anim = string.lower(UI.tagAnim:get() or "static")
+    local key = want .. "|" .. anim
+    if key == C.key then return end
+    C.key = key
+    if want == "" then
+        pcall(clantag.reset)
+    else
+        pcall(clantag.set, want, anim, 0.3)
+    end
+end
+
+local function onHit()
+    if not UI.hitOn:get() then return end
+    local now = globals.curtime()
+    if now - H.t < UI.hitDur:get() then return end
+    H.t = now
+    if H.img then
+        local old = H.img
+        pcall(function() old:Remove() end)
+        H.img = nil
+    end
+    local w2, h2 = render.screen_size()
+    local ok, img = pcall(render.image, w2 / 2 - 200, h2 / 2 - 200, 400, 400,
+        HIT_IMAGES[math.random(1, #HIT_IMAGES)], color(255, 255, 255), 0, 100)
+    if ok then H.img = img end
+end
+
+local function updateThreat(tc)
+    if tc - T.last < 2 then return end
+    T.last = tc
+    T.on = false
+    T.who = nil
+    local info = aa.get_info()
+    local head = info and info.server_head_pos
+    if not head then return end
+    local range = UI.threatRange:get()
+    for _, e in ipairs(getEnemies()) do
+        if alive(e) then
+            local hp = hitboxPos(e, "head")
+            if hp and (hp - head).Magnitude < range then
+                local frac = trace.line(hp, head)
+                if frac >= 0.98 then
+                    T.on = true
+                    T.who = e
+                    break
+                end
+            end
+        end
+    end
+end
+
+local function isNightmare(p)
+    local kw = string.lower(UI.nmKey:get() or "")
+    if kw == "" then return false end
+    local ok, name = pcall(clantag.format, p)
+    if not ok or type(name) ~= "string" then return false end
+    return string.find(string.lower(name), kw, 1, true) ~= nil
+end
+
+local function refreshNm(tc)
+    if tc - NM.last < 64 then return end
+    NM.last = tc
+    local any = false
+    for _, p in ipairs(getEnemies()) do
+        if alive(p) then
+            local st = stateOf(entity.get_player_slot(p) or p)
+            st.nm = isNightmare(p)
+            if st.nm then any = true end
+        end
+    end
+    A.nmPresent = any
+end
+
+local function hazardWords()
+    local txt = string.lower(UI.fgWords:get() or "")
+    if FG.wordsKey ~= txt then
+        FG.wordsKey = txt
+        local words = {}
+        for w in string.gmatch(txt, "[^,%s]+") do
+            words[#words + 1] = w
+        end
+        FG.words = words
+        FG.dirty = true
+    end
+    return FG.words
+end
+
+local function hazardMatch(o, words, mine)
+    local nm = string.lower(o.Name)
+    for _, w in ipairs(words) do
+        if string.find(nm, w, 1, true) then
+            if mine and o:IsDescendantOf(mine) then return false end
+            return o:IsA("BasePart") or o:IsA("Fire") or o:IsA("ParticleEmitter")
+                or o:IsA("Attachment") or o:IsA("Model")
+        end
+    end
+    return false
+end
+
+local function startScan()
+    if FG.scanning then return end
+    FG.scanning = true
+    FG.dirty = false
+    task.spawn(function()
+        local words = hazardWords()
+        FG.list = {}
+        if #words > 0 then
+            local ok, all = pcall(function() return workspace:GetDescendants() end)
+            if ok and type(all) == "table" then
+                local me = lp()
+                local mine = me and me.Character
+                local n = #all
+                local i = 1
+                while i <= n do
+                    local last = math.min(i + 249, n)
+                    local from = i
+                    pcall(function()
+                        for j = from, last do
+                            if #FG.list >= 48 then return end
+                            local o = all[j]
+                            if hazardMatch(o, words, mine) then
+                                FG.list[#FG.list + 1] = o
+                            end
+                        end
+                    end)
+                    i = last + 1
+                    task.wait()
+                end
+            end
+        end
+        FG.scanning = false
+    end)
+end
+
+pcall(function()
+    workspace.DescendantAdded:Connect(function(o)
+        if not UI.fgOn:get() or #FG.list >= 48 then return end
+        local words = hazardWords()
+        if #words == 0 then return end
+        local me = lp()
+        local mine = me and me.Character
+        local ok, good = pcall(hazardMatch, o, words, mine)
+        if ok and good then FG.list[#FG.list + 1] = o end
+    end)
+end)
+
+local function hazardInfo(o)
+    local ok, pos, extra = pcall(function()
+        if o:IsA("BasePart") then
+            return o.Position, math.max(o.Size.X, o.Size.Z) / 2
+        end
+        if o:IsA("Model") then
+            local cf, size = o:GetBoundingBox()
+            return cf.Position, math.max(size.X, size.Z) / 2
+        end
+        if o:IsA("Attachment") then
+            return o.WorldPosition, 0
+        end
+        local par = o.Parent
+        if par and par:IsA("BasePart") then
+            return par.Position, math.max(par.Size.X, par.Size.Z) / 2
+        end
+        if par and par:IsA("Attachment") then
+            return par.WorldPosition, 0
+        end
+        return nil, 0
+    end)
+    if ok then return pos, extra or 0 end
+    return nil, 0
+end
+
+local function fireGuard(tc)
+    if not UI.fgOn:get() then
+        FG.evading = false
+        return false
+    end
+    hazardWords()
+    if (FG.dirty or not FG.started) and not FG.scanning then
+        FG.started = true
+        startScan()
+    end
+    if #FG.list == 0 then
+        FG.evading = false
+        return false
+    end
+    if tc % 2 == 1 and FG.evading then return true end
+    if not FG.evading and tc % 3 ~= 0 then return false end
+    local hrp = rootPart()
+    if not hrp then
+        FG.evading = false
+        return false
+    end
+    local pos = hrp.Position
+    local rad = UI.fgRadius:get()
+    local nowT = globals.curtime()
+    K.fireBurn(nowT)
+    local boosting = nowT < K.fire.boost
+    if boosting then rad = rad * 1.6 end
+    local push = Vector3.new(0, 0, 0)
+    local bestFlat, bestD, bestRad = nil, 1e9, rad
+    for i = #FG.list, 1, -1 do
+        local o = FG.list[i]
+        local okp, par = pcall(function() return o.Parent end)
+        if not okp or par == nil then
+            table.remove(FG.list, i)
+        else
+            local hp, extra = hazardInfo(o)
+            if hp then
+                local flat = Vector3.new(pos.X - hp.X, 0, pos.Z - hp.Z)
+                local d = flat.Magnitude
+                local r2 = rad + extra
+                if d < r2 and math.abs(pos.Y - hp.Y) < 14 then
+                    if d > 0.05 then push = push + flat.Unit * (r2 - d) end
+                    if d < bestD then
+                        bestFlat, bestD, bestRad = flat, d, r2
+                    end
+                end
+            end
+        end
+    end
+    if not bestFlat then
+        FG.evading = false
+        return false
+    end
+    FG.evading = true
+    local dir = Vector3.new(1, 0, 0)
+    if push.Magnitude > 0.05 then
+        dir = push.Unit
+    elseif bestFlat.Magnitude > 0.05 then
+        dir = bestFlat.Unit
+    end
+    dir = K.escape(pos, dir)
+    if UI.fgMode:get() == "Teleport Out" or boosting then
+        if tc - FG.last >= 6 then
+            FG.last = tc
+            pcall(function() hrp.CFrame = hrp.CFrame + dir * (bestRad - bestD + 2) end)
+        end
+    else
+        local sp = UI.fgSpeed:get()
+        pcall(function()
+            local v = hrp.AssemblyLinearVelocity
+            hrp.AssemblyLinearVelocity = Vector3.new(dir.X * sp, v.Y, dir.Z * sp)
+        end)
+    end
+    return true
+end
+
+local function ultraWallbang(tc, eye)
+    if not (UI.uwOn:get() and kbOn(UI.uwKey)) or not eye then
+        UW.active = false
+        UW.live = false
+        UW.target = nil
+        return false
+    end
+    if tc - UW.scan >= 3 then
+        UW.scan = tc
+        local need = UI.uwMin:get()
+        local arm = math.min(UI.uwArm:get(), UI.uwPredict:get())
+        local points = {}
+        local steps = {}
+        local t = 2
+        while t <= arm do
+            local pe = predictEye(eye, t)
+            if pe then
+                points[t] = pe
+                steps[#steps + 1] = t
+            end
+            t = t + 2
+        end
+        local foundE, bestT = nil, nil
+        for _, e in ipairs(K.sorted(eye)) do
+            if alive(e) then
+                for _, hb in ipairs(WB_HITBOXES) do
+                    if dmgInfo(eye, e, hb) >= need then
+                        foundE, bestT = e, 0
+                        break
+                    end
+                end
+                if bestT == 0 then break end
+                for _, tt in ipairs(steps) do
+                    if bestT == nil or tt < bestT then
+                        for _, hb in ipairs(WB_HITBOXES) do
+                            if dmgInfo(points[tt], e, hb) >= need then
+                                foundE, bestT = e, tt
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if foundE then
+            UW.holdTo = tc + UI.uwHold:get()
+            UW.target = foundE
+            UW.live = (bestT == 0)
+        end
+    end
+    if UW.target and not alive(UW.target) then
+        UW.target = nil
+        UW.holdTo = -100
+    end
+    UW.active = tc < UW.holdTo
+    if not UW.active then UW.live = false end
+    if UW.active and UW.live and UI.uwShift:get() and tc - UW.last >= 3
+        and rage.is_double_tap_charged()
+        and not rage.is_double_tap_shifting() then
+        UW.last = tc
+        pcall(rage.shift_ticks, 14, true)
+        aa.unchoke()
+    end
+    return UW.active
+end
+
+local function resetAAState()
+    pcall(aa.reset)
+    A.mod = nil
+    S.lagOff = false
+end
+
+local function applyModifier(name)
+    if A.mod == name then return end
+    A.mod = name
+    if name == "None" then
+        aa.override_yaw_modifier("Disabled")
+    elseif name == "Spin" or name == "3-Way" or name == "5-Way" then
+        aa.override_yaw_modifier(name)
+    elseif name == "Sway" then
+        aa.override_yaw_modifier(function(t, base) return math.sin(t * 0.2) * 35 end)
+    elseif name == "Light Speed" then
+        aa.override_yaw_modifier(function(t, base) return (t % 2 == 0) and 180 or -180 end)
+    end
+end
+
+local function pixelShift(mag)
+    local hrp = rootPart()
+    if not hrp then return end
+    local o = Vector3.new(math.random(-100, 100) / 100 * mag,
+                          math.random(-50, 50) / 100 * mag,
+                          math.random(-100, 100) / 100 * mag)
+    pcall(function() hrp.CFrame = hrp.CFrame + o end)
+end
+
+local function ghostSway()
+    local hrp = rootPart()
+    if not hrp then return end
+    local mag = UI.ghSway:get()
+    GH.phase = GH.phase + 0.35
+    local o = Vector3.new(math.sin(GH.phase) * mag, 0, math.cos(GH.phase * 0.8) * mag)
+    pcall(function() hrp.CFrame = hrp.CFrame:Lerp(hrp.CFrame + o, 0.6) end)
+end
+
+local function lbyTick(now)
+    if now < LB.target then return end
+    LB.side = not LB.side
+    if not LB.side then LB.phase = not LB.phase end
+    local lo = UI.lbyMin:get() / 1000
+    local hi = math.max(lo, UI.lbyMax:get() / 1000)
+    LB.target = now + lo + math.random() * (hi - lo)
+end
+
+local function jitterValue(tc, inv)
+    local mode = UI.jitMode:get()
+    local amt = UI.jitAmt:get()
+    if mode == "Off" or amt == 0 then return 0 end
+    if mode == "Tick Jitter" then
+        A.jdir = not A.jdir
+        return A.jdir and amt or -amt
+    elseif mode == "Irregular" then
+        if tc >= A.jnext then
+            A.jdir = not A.jdir
+            A.jnext = tc + (tc % 4) + 1
+        end
+        local k = 0.5 + math.random() * 0.5
+        return A.jdir and amt * k or -(amt * k)
+    elseif mode == "Desync-Synced" then
+        return inv and amt or -amt
+    elseif mode == "Spin" then
+        A.spin = (A.spin + UI.jitSpin:get() * globals.frametime()) % 360
+        return A.spin
+    elseif mode == "5-Way" then
+        A.five = (A.five + 1) % 5
+        return ({ -amt, -amt / 2, 0, amt / 2, amt })[A.five + 1]
+    elseif mode == "Random" then
+        return (math.random() * 2 - 1) * amt
+    end
+    return 0
+end
+
+local function baseYawValue()
+    local m = UI.yawBase:get()
+    if m == "Backward" then return 180 end
+    if m == "Sideways" then return 90 end
+    if m == "Forward" then return 0 end
+    if m == "Custom" then return UI.yawCustom:get() end
+    return nil
+end
+
+local function updateManual()
+    if not UI.manOn:get() then
+        A.manual = nil
+    elseif kbOn(UI.manL) then
+        A.manual = "Left"
+    elseif kbOn(UI.manR) then
+        A.manual = "Right"
+    elseif kbOn(UI.manB) then
+        A.manual = "Back"
+    else
+        A.manual = nil
+    end
+end
+
+local function fsExposure(yaw, heads, head)
+    local from = head + yawVec(yaw) * 2
+    local count = 0
+    local near = math.huge
+    for _, h in ipairs(heads) do
+        local f = trace.line(from, h)
+        if f < 1 then
+            count = count + 1
+            local d = f * (from - h).Magnitude
+            if d < near then near = d end
+        end
+    end
+    local score = count * 100
+    if UI.fsNear:get() and count > 0 then
+        score = score + math.max(0, 200 - near) * 0.3
+    end
+    return score
+end
+
+local function freestandYaw(tc)
+    if tc - FS.tick < 4 then return FS.yaw end
+    FS.tick = tc
+    FS.yaw = nil
+    local info = aa.get_info()
+    local head = info and info.server_head_pos
+    local me = lp()
+    local mypos = me and entity.get_player_position(me)
+    if not head or not mypos then return nil end
+    local radius = UI.fsRadius:get()
+    local heads = {}
+    for _, e in ipairs(getEnemies()) do
+        if alive(e) then
+            local hp = hitboxPos(e, "head")
+            local pos = entity.get_player_position(e)
+            if hp and pos and (pos - mypos).Magnitude <= radius then
+                heads[#heads + 1] = hp
+            end
+        end
+    end
+    if #heads == 0 then return nil end
+    local step = math.max(5, UI.fsSteps:get())
+    local bestS, bestY = 0, nil
+    local y = -180
+    while y <= 180 - step do
+        local sc = fsExposure(y, heads, head)
+        if sc > bestS then
+            bestS = sc
+            bestY = y
+        end
+        y = y + step
+    end
+    FS.yaw = bestY
+    return bestY
+end
+
+local function aimThreat(tc)
+    if tc - PN.tick < 2 then return PN.cache end
+    PN.tick = tc
+    PN.cache = false
+    local me = lp()
+    local head = me and hitboxPos(me, "head")
+    if not head then return false end
+    local cone = UI.panicCone:get()
+    local aimCheck = UI.panicAim:get()
+    for _, e in ipairs(getEnemies()) do
+        if alive(e) then
+            local eh = hitboxPos(e, "head")
+            if eh then
+                local frac = trace.line(eh, head)
+                if frac >= 0.98 then
+                    local dist = (eh - head).Magnitude
+                    if not aimCheck or dist < 60 then
+                        PN.cache = true
+                        break
+                    end
+                    local _, yaw = entity.get_player_angles_deg(e)
+                    if yaw then
+                        local d = head - eh
+                        local bearing = math.deg(atan2(d.X, d.Z))
+                        local c2 = cone * clampN(500 / math.max(dist, 1), 0.5, 2)
+                        if angDist(bearing, yaw) <= math.min(c2, 89) then
+                            PN.cache = true
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return PN.cache
+end
+
+local function dtdSide()
+    local pat = UI.dtdPattern:get()
+    if pat == "Left Only" then return false end
+    if pat == "Right Only" then return true end
+    if pat == "Random" then return math.random() > 0.5 end
+    return not DTA.side
+end
+
+local function dtdUpdate(now)
+    if not UI.dtdOn:get() or not kbOn(UI.dtdKey) then
+        DTA.state = 0
+        DTA.was = false
+        return false
+    end
+    local sh = rage.is_double_tap_shifting()
+    if DTA.was and not sh and DTA.state == 1 then
+        if UI.dtdUnchoke:get() then pcall(aa.unchoke) end
+        DTA.state = 2
+        DTA.since = now
+    end
+    DTA.was = sh
+    if DTA.state == 2 and now - DTA.since >= 0.25 then DTA.state = 0 end
+    if DTA.state == 0 and sh then
+        DTA.state = 1
+        DTA.last = 0
+    end
+    if DTA.state == 1 then
+        local iv = math.max(UI.dtdInt:get() / 1000, 0.008)
+        if now - DTA.last >= iv then
+            DTA.side = dtdSide()
+            DTA.last = now
+        end
+        return true
+    end
+    return false
+end
+
+local DS_FIB = { 1, 2, 3, 5, 8, 13, 8, 5, 3, 2 }
+local DS_MODES = { "Pendulum", "Fibonacci", "Breathing", "Anti-Brute", "LBY Break", "Asymmetric" }
+
+local function dsState()
+    local D = A.ds
+    if not D then
+        D = { phase = 0, inv = false, fib = 1, fibNext = 0, hp = 100, hits = { [true] = 0, [false] = 0 },
+              ladder = 0, holdTo = 0, burst = 0, lbySide = false, tri = 1, mix = nil, mixTo = 0,
+              lastSet = nil, asymNext = 0, mode = "-" }
+        A.ds = D
+    end
+    return D
+end
+
+local function dsRun(mode, P, D, tc, now, lo, hi, speed)
+    local span = hi - lo
+    local before = D.inv
+    if mode == "Pendulum" then
+        D.phase = D.phase + speed * 0.03
+        local s = math.sin(D.phase)
+        D.inv = s > 0
+        P.limit = lo + span * math.sqrt(math.abs(s))
+    elseif mode == "Fibonacci" then
+        if tc >= D.fibNext then
+            D.inv = not D.inv
+            D.fib = (D.fib % #DS_FIB) + 1
+            D.fibNext = tc + DS_FIB[D.fib]
+        end
+        P.limit = lo + span * (0.4 + 0.6 * DS_FIB[D.fib] / 13)
+    elseif mode == "Breathing" then
+        D.phase = D.phase + speed * 0.04
+        local tri = math.abs(((D.phase / math.pi) % 2) - 1)
+        if tri < 0.1 and D.tri >= 0.1 then
+            D.inv = not D.inv
+        end
+        D.tri = tri
+        P.limit = lo + span * tri
+    elseif mode == "Anti-Brute" then
+        if S.hp < D.hp then
+            D.hits[D.inv] = D.hits[D.inv] + 1
+            D.ladder = (D.ladder + 1) % 3
+            D.inv = not D.inv
+            D.holdTo = now + 0.4 + math.random() * 0.8
+        elseif now >= D.holdTo then
+            local pref = D.hits[true] <= D.hits[false]
+            if math.random() < 0.65 then
+                D.inv = pref
+            else
+                D.inv = not D.inv
+            end
+            D.holdTo = now + 0.3 + math.random() * 1.1
+        end
+        local rung = ({ 1.0, 0.68, 0.4 })[D.ladder + 1]
+        P.limit = lo + span * rung + (math.random() * 2 - 1) * 4
+    elseif mode == "LBY Break" then
+        lbyTick(now)
+        if LB.side ~= D.lbySide then
+            D.lbySide = LB.side
+            D.burst = 3
+        end
+        if D.burst > 0 then
+            D.burst = D.burst - 1
+            D.inv = not D.inv
+            P.limit = (D.burst % 2 == 0) and hi or lo
+        else
+            D.inv = LB.phase
+            P.limit = hi
+        end
+    elseif mode == "Asymmetric" then
+        if tc >= D.asymNext then
+            D.inv = not D.inv
+            D.asymNext = tc + math.random(2, 4)
+        end
+        P.limit = D.inv and hi or (lo + span * 0.45)
+    end
+    P.inv = D.inv
+    return D.inv ~= before
+end
+
+local function dsPlan(P, tc, now)
+    local D = dsState()
+    if D.lastSet ~= nil and A.inv ~= D.lastSet then
+        D.inv = A.inv
+    end
+    local lo = clampN(UI.dsMin:get(), 10, 86)
+    local hi = clampN(UI.dsMax:get(), 10, 86)
+    if lo > hi then lo, hi = hi, lo end
+    local speed = UI.dsSpeed:get()
+    if UI.dsProf:get() then
+        local okM, mst = pcall(movement.get_state, lp())
+        if okM and type(mst) == "string" then
+            if mst == "InAir" then
+                hi = math.min(hi, UI.dsAirMax:get())
+            elseif mst == "Running" then
+                hi = math.min(hi, UI.dsMoveMax:get())
+                speed = UI.dsMoveSpeed:get()
+            elseif mst == "Crouching" then
+                hi = math.min(hi, UI.dsDuckMax:get())
+            end
+        end
+        if lo > hi then lo = math.max(10, hi - 10) end
+    end
+    local mode = UI.dsMode:get()
+    if mode == "Chaos Mix" then
+        if not D.mix or now >= D.mixTo then
+            D.mix = DS_MODES[math.random(1, #DS_MODES)]
+            D.mixTo = now + UI.dsMixTime:get() * (0.7 + math.random() * 0.6)
+        end
+        mode = D.mix
+    end
+    local flipped = dsRun(mode, P, D, tc, now, lo, hi, speed)
+    P.limit = clampN(P.limit, 10, 86)
+    if flipped and UI.dsUnchoke:get() then
+        P.unchoke = true
+    end
+    if UI.dsRoll:get() and P.ext == nil then
+        local amt = UI.dsRollAmt:get()
+        P.ext = (P.inv and 1 or -1) * amt * (0.6 + 0.4 * math.sin(now * 9))
+    end
+    D.hp = S.hp
+    D.mode = mode
+    D.lastSet = P.inv
+    A.inv = P.inv
+end
+
+local function planAA(tc, now)
+    local P = {
+        pitch = nil, fakePitch = nil, fakePitchAngle = nil, ext = nil,
+        yaw = 0, inv = nil, limit = UI.desync:get(),
+        lagOn = UI.lag:get(), lagLimit = UI.lagLimit:get(), lagVar = UI.lagVar:get(),
+        unchoke = false, teleport = false, shift = false, ghost = false,
+        base = nil, baseMode = "camera", ovr = false,
+    }
+
+    if UI.adaptLag:get() then
+        local okM, mst = pcall(movement.get_state, lp())
+        if okM and type(mst) == "string" then
+            if mst == "InAir" then
+                P.lagLimit = UI.lagAir:get()
+            elseif mst == "Running" then
+                P.lagLimit = UI.lagMove:get()
+            else
+                P.lagLimit = UI.lagStand:get()
+            end
+        end
+    end
+
+    local pm = UI.pitch:get()
+    if pm == "Down" or pm == "Up" or pm == "Zero" then
+        P.pitch = pm
+    elseif pm == "Fake Up" then
+        P.pitch = "Down"; P.fakePitch = "Up"
+    elseif pm == "Fake Zero" then
+        P.pitch = "Down"; P.fakePitch = "Zero"
+    elseif pm == "Random" then
+        P.pitch = math.random(-89, 89)
+    end
+    local fa = UI.fakePitchAngle:get()
+    if fa ~= 0 then P.fakePitchAngle = fa end
+    local ex = UI.ext:get()
+    if ex ~= 0 then P.ext = ex end
+
+    local sm = UI.sideMode:get()
+    if sm == "LBY" or sm == "Phase" then lbyTick(now) end
+    if sm == "Static" then
+        P.inv = kbOn(UI.invertKey)
+    elseif sm == "Jitter" then
+        if tc - A.lastFlip >= UI.jitterTicks:get() then
+            A.lastFlip = tc
+            A.inv = not A.inv
+        end
+        P.inv = A.inv
+    elseif sm == "Random" then
+        if tc % 2 == 0 then A.inv = (math.random(1, 2) == 1) end
+        P.inv = A.inv
+    elseif sm == "Drift" then
+        A.phase = A.phase + 0.1
+        P.yaw = math.sin(A.phase) * UI.driftAmp:get()
+        if now >= A.nextHold then
+            A.inv = not A.inv
+            A.nextHold = now + 1 + math.random() * 2
+        end
+        P.inv = A.inv
+    elseif sm == "LBY" then
+        A.inv = LB.side
+        P.inv = A.inv
+    elseif sm == "Phase" then
+        A.inv = LB.phase
+        P.inv = A.inv
+    elseif sm == "Per Shift" then
+        local shifting = rage.is_double_tap_shifting()
+        if shifting and not A.wasShift then A.inv = (math.random() > 0.5) end
+        A.wasShift = shifting
+        P.inv = A.inv
+    end
+
+    if UI.dsOn:get() then
+        dsPlan(P, tc, now)
+    end
+
+    if A.flipInv then
+        A.flipInv = false
+        A.inv = not A.inv
+        P.inv = A.inv
+        P.unchoke = true
+    end
+
+    P.yaw = P.yaw + jitterValue(tc, P.inv)
+
+    if UI.chaos:get() then
+        P.lagOn = true
+        P.lagLimit = UI.chaosChoke:get()
+        P.lagVar = 100
+        if tc % 2 == 0 then A.inv = (math.random(1, 2) == 1) end
+        P.inv = A.inv
+        P.yaw = P.yaw + math.sin(now * 50) * UI.chaosJitter:get()
+        if math.random(1, 5) == 1 then P.unchoke = true end
+        if UI.pixelShift:get() and tc % 2 == 0 then P.shift = true end
+    end
+
+    local dtd = dtdUpdate(now)
+    updateManual()
+    local fsYaw = nil
+    if A.manual then
+        P.ovr = true
+        P.baseMode = "camera"
+        if A.manual == "Left" then P.base = -90
+        elseif A.manual == "Right" then P.base = 90
+        else P.base = 180 end
+    elseif UI.fsOn:get() and kbOn(UI.fsKey) and not dtd then
+        fsYaw = freestandYaw(tc)
+        if fsYaw then
+            P.ovr = true
+            P.base = fsYaw
+            P.baseMode = "world"
+        end
+    end
+    if not P.ovr then
+        local bv = baseYawValue()
+        if bv then
+            P.ovr = true
+            P.base = bv
+            P.baseMode = "camera"
+        end
+    end
+
+    local reactive = tc < A.reactUntil
+    local nmThreat = A.nmPresent and UI.nmAA:get()
+
+    local panic = UI.panicOn:get() and not dtd and aimThreat(tc)
+    PN.active = panic and true or false
+    if panic then
+        P.ext = UI.panicExt:get() * (A.inv and 1 or -1)
+        if UI.panicUnchoke:get() and tc % 2 == 0 then P.unchoke = true end
+    end
+
+    if dtd then
+        local fl = UI.dtdPitch:get()
+        if fl > 0 then
+            P.pitch = DTA.side and fl or -fl
+            P.fakePitch = nil
+        end
+        local yf = UI.dtdYaw:get()
+        if yf > 0 then
+            P.yaw = P.yaw + (DTA.side and yf or -yf)
+        end
+    end
+
+    if UI.antiMiss:get() and kbOn(UI.antiMissKey) and (T.on or reactive) then
+        A.inv = not A.inv
+        P.inv = A.inv
+        local swing = UI.amSwing:get()
+        P.yaw = P.yaw + ((tc % 2 == 0) and swing or -swing)
+        if tc % UI.amUnchoke:get() == 0 then P.unchoke = true end
+    end
+
+    local defOn = UI.defensive:get() and (T.on or reactive or nmThreat)
+    A.def = defOn and true or false
+    if defOn then
+        P.lagOn = true
+        P.lagLimit = 14
+        P.lagVar = 0
+        if tc % UI.defPeriod:get() == 0 then
+            P.pitch = (math.random(1, 2) == 1) and 89 or -89
+            P.yaw = P.yaw + ((math.random(1, 2) == 1) and 180 or -180)
+            P.ext = math.random(-100, 100)
+            P.unchoke = true
+            if UI.defShift:get() and now - A.shiftLast > 1.0 and rage.is_double_tap_charged() then
+                A.shiftLast = now
+                pcall(rage.shift_ticks, 14)
+            end
+        end
+    end
+
+    if UI.ghOn:get() and kbOn(UI.ghKey) then
+        GH.on = true
+        P.ghost = true
+        P.lagOn = true
+        P.lagLimit = UI.ghChoke:get()
+        P.lagVar = 0
+        if tc % UI.ghFlush:get() == 0 then P.unchoke = true end
+    else
+        GH.on = false
+    end
+
+    if UI.chokeTp:get() and tc % UI.chokeTpTicks:get() == 0 then
+        P.teleport = true
+        P.unchoke = true
+    end
+
+    if UI.lcOn:get() then
+        local okS, sp = pcall(movement.get_speed, lp())
+        if okS and type(sp) == "number" and sp > UI.lcSpeed:get() and tc % UI.lcTicks:get() == 0 then
+            P.teleport = true
+            P.unchoke = true
+        end
+    end
+    if UI.ptOn:get() and panic and S.hp <= UI.ptHp:get() and tc % UI.ptTicks:get() == 0 then
+        P.teleport = true
+        P.unchoke = true
+    end
+
+    if UI.survOn:get() and S.hp <= UI.survHp:get() and K.anyEnemy() then
+        P.lagOn = true
+        P.lagLimit = 14
+        P.lagVar = UI.survVar:get()
+        P.limit = 86
+        if T.on or tc < A.reactUntil then
+            if tc % UI.survFlick:get() == 0 then
+                P.ext = math.random(-100, 100)
+                P.unchoke = true
+            end
+            P.yaw = P.yaw + ((tc % 2 == 0) and 90 or -90)
+        end
+    end
+
+    if UI.idleLag:get() and not K.anyEnemy() then
+        P.lagOn = false
+        P.unchoke = false
+        P.teleport = false
+    end
+
+    if dtd then
+        A.owner = "DT"
+    elseif A.manual then
+        A.owner = "MANUAL"
+    elseif fsYaw then
+        A.owner = "FREESTAND"
+    elseif panic then
+        A.owner = "PANIC"
+    else
+        A.owner = "AA"
+    end
+
+    return P
+end
+
+local function applyAA(P)
+    if P.ovr ~= A.ovr then
+        if A.ovr and not P.ovr then resetAAState() end
+        A.ovr = P.ovr
+    end
+    applyModifier(UI.yawMod:get())
+    aa.override_body_yaw(true)
+    aa.override_desync_limits(P.limit, P.limit)
+    if P.inv ~= nil then aa.override_inverter(P.inv) end
+    if P.ovr then
+        aa.override_yaw(norm(P.base + P.yaw), P.baseMode)
+        aa.override_yaw_offset(0)
+    else
+        aa.override_yaw_offset(P.yaw, true)
+    end
+    aa.override_pitch(P.pitch)
+    aa.override_fake_pitch(P.fakePitch)
+    aa.override_fake_pitch_angle(P.fakePitchAngle)
+    aa.override_extended_angles(P.ext)
+
+    if P.lagOn and not S.stopped then
+        aa.override_fake_lag(true)
+        aa.override_fake_lag_limit(P.lagLimit)
+        aa.override_fake_lag_variability(P.lagVar)
+        S.lagOff = false
+    elseif not S.lagOff then
+        S.lagOff = true
+        aa.override_fake_lag(false)
+        if aa.is_fake_lag_choking() then aa.flush_choked() end
+    end
+
+    if P.unchoke and not S.lagOff then aa.unchoke() end
+    if P.teleport then aa.force_teleport() end
+    if P.shift then pixelShift(UI.pixelMag:get()) end
+    if P.ghost and not S.stopped then ghostSway() end
+end
+
+local function applyRage(md, hc)
+    if md == nil and hc == nil then
+        if RG.md ~= nil or RG.hc ~= nil then
+            rage.reset()
+            RG.md = nil
+            RG.hc = nil
+            FB.baim = false
+            FB.safe = false
+        end
+        return
+    end
+    if md ~= nil and md ~= RG.md then
+        RG.md = md
+        rage.override_min_damage(md)
+    end
+    if hc ~= nil and hc ~= RG.hc then
+        RG.hc = hc
+        rage.override_hitchance(hc)
+    end
+end
+
+local function findLethal(eye)
+    for _, e in ipairs(getEnemies()) do
+        if alive(e) then
+            local hp = entity.get_player_health(e) or 100
+            local dh = dmgTo(eye, e, "head")
+            local dc = dmgTo(eye, e, "chest")
+            if dh >= hp or dc >= hp then return e end
+        end
+    end
+    return nil
+end
+
+local function stopLogic(tc, eye, uwOn, evading)
+    local want = false
+    if UI.iqOn:get() and eye then
+        if tc - IQ.last >= 3 then
+            IQ.last = tc
+            IQ.target = findLethal(eye)
+        end
+        if IQ.target and not alive(IQ.target) then IQ.target = nil end
+        if IQ.target then
+            want = true
+            if UI.iqDt:get() and tc - IQ.dtLast >= 4 and rage.is_double_tap_charged() then
+                IQ.dtLast = tc
+                pcall(rage.shift_ticks, 14, true)
+            end
+        end
+    else
+        IQ.target = nil
+    end
+
+    if not want and uwOn then want = true end
+
+    if not want and UI.autoStop:get() and eye then
+        local t = rage.get_target()
+        if t and t.player then
+            local ep = entity.get_player_position(t.player)
+            if ep and clear(eye, ep, t.player) then want = true end
+        end
+    end
+
+    if not want and UI.earlyStop:get() > 0 and eye then
+        local t = rage.get_target()
+        if t and t.player then
+            local pe = predictEye(eye, UI.earlyStop:get())
+            local ep = entity.get_player_position(t.player)
+            if pe and ep and clear(pe, ep, t.player) then want = true end
+        end
+    end
+
+    if want then S.holdTo = tc + UI.stopHold:get() end
+    if tc < S.holdTo then want = true end
+    if evading then want = false end
+
+    if want then stopOn() else stopOff() end
+    return IQ.target ~= nil
+end
+
+local function applyForce()
+    local b = UI.fbOn:get() and kbOn(UI.fbKey) or false
+    local sp = UI.fsafeOn:get() and kbOn(UI.fsafeKey) or false
+    if b ~= FB.baim then
+        FB.baim = b
+        pcall(rage.override_force_baim, b)
+    end
+    if sp ~= FB.safe then
+        FB.safe = sp
+        pcall(rage.override_force_safe_point, sp)
+    end
+end
+
+local function syncHitsound()
+    local want = ""
+    if UI.hsndOn:get() then want = tostring(UI.hsnd:get() or "") end
+    if want == HSND.key then return end
+    HSND.key = want
+    if want == "" then
+        pcall(sounds.reset_hitsound)
+    else
+        pcall(sounds.override_hitsound, want, 1.0, 1.0)
+    end
+end
+
+local function updatePriority(tc)
+    if not UI.prioOn:get() then return end
+    if tc - PRIO.tick < 8 then return end
+    PRIO.tick = tc
+    local list = getEnemies()
+    local best, bh = nil, 1e9
+    for _, e in ipairs(list) do
+        if alive(e) then
+            local h = entity.get_player_health(e) or 100
+            if h < bh then
+                best, bh = e, h
+            end
+        end
+    end
+    for _, e in ipairs(list) do
+        if alive(e) then pcall(plist.set, e, "High priority", e == best) end
+    end
+end
+
+local function peekAssist()
+    local hrp = rootPart()
+    if not (UI.peekOn:get() and kbOn(UI.peekKey)) or not hrp then
+        PK.origin = nil
+        PK.was = false
+        PK.ret = false
+        return false
+    end
+    if not PK.was then
+        PK.was = true
+        PK.origin = hrp.Position
+    end
+    if PK.ret and PK.origin then
+        local d = PK.origin - hrp.Position
+        if d.Magnitude < 1.2 then
+            PK.ret = false
+        else
+            pcall(function() hrp.CFrame = hrp.CFrame + d * UI.peekSpeed:get() end)
+        end
+    end
+    return PK.ret
+end
+
+local function groupOf(r)
+    r = r or "-"
+    if string.find(r, "lby", 1, true) then return "lby" end
+    if string.find(r, "last_hit", 1, true) then return "last_hit" end
+    if string.find(r, "anti_miss", 1, true) then return "anti_miss" end
+    if string.find(r, "free", 1, true) then return "free" end
+    if string.find(r, "nm", 1, true) then return "nm" end
+    if r == "v+58" or r == "v-58" or r == "v+86" or r == "v-86" or r == "visual" then return "visual" end
+    return r
+end
+
+local function bump(tbl, key, hit)
+    local s = tbl[key]
+    if not s then
+        s = { h = 0, m = 0 }
+        tbl[key] = s
+    end
+    if hit then s.h = s.h + 1 else s.m = s.m + 1 end
+end
+
+local function sampleHistory(st, tc, vis)
+    if tc - st.sampTick < 2 then return end
+    st.sampTick = tc
+    local h = st.hist
+    h[#h + 1] = vis
+    if #h > 8 then table.remove(h, 1) end
+    local n = #h
+    if n >= 3 then
+        local sum = 0
+        for i = 2, n do
+            sum = sum + math.abs(norm(h[i] - h[i - 1]))
+        end
+        st.jit = sum / (n - 1)
+    end
+end
+
+local function freeSide(st, tc, eye, p)
+    if tc - st.freeTick < 4 then return st.free end
+    st.freeTick = tc
+    st.free = 0
+    if not eye then return 0 end
+    local head = hitboxPos(p, "head")
+    if not head then return 0 end
+    local dir = head - eye
+    local flat = Vector3.new(dir.X, 0, dir.Z)
+    if flat.Magnitude < 0.01 then return 0 end
+    local unit = flat.Unit
+    local right = Vector3.new(unit.Z, 0, -unit.X)
+    local rOpen = clear(eye, head + right * 1.2, p)
+    local lOpen = clear(eye, head - right * 1.2, p)
+    if rOpen and not lOpen then
+        st.free = 1
+    elseif lOpen and not rOpen then
+        st.free = -1
+    end
+    return st.free
+end
+
+local function pushBad(st, a, tc)
+    local b = st.bad
+    b[#b + 1] = { a = a, t = tc }
+    if #b > 8 then table.remove(b, 1) end
+end
+
+local function isBad(st, a, tc, span)
+    for _, r in ipairs(st.bad) do
+        if tc - r.t < span and math.abs(r.a - a) < 8 then return true end
+    end
+    return false
+end
+
+local function globalPrior(g)
+    local s = GR[g]
+    if not s then return 0.5 end
+    return (s.h + 1) / (s.h + s.m + 2)
+end
+
+local function classify(st, tc, animOff)
+    if st.clsTick == tc then return end
+    st.clsTick = tc
+    local v = 0
+    if animOff >= 8 then
+        v = 1
+    elseif animOff <= -8 then
+        v = -1
+    end
+    local h = st.sgn
+    h[#h + 1] = v
+    if #h > 16 then table.remove(h, 1) end
+    st.mag = st.mag * 0.9 + math.abs(animOff) * 0.1
+    local n = #h
+    if n < 8 then
+        st.class = "unknown"
+        st.period = nil
+        return
+    end
+    local flips = 0
+    for i = 2, n do
+        if h[i] ~= h[i - 1] then flips = flips + 1 end
+    end
+    local per = nil
+    for P = 1, 6 do
+        local okp = true
+        for i = P + 1, n do
+            if h[i] ~= h[i - P] then
+                okp = false
+                break
+            end
+        end
+        if okp then
+            per = P
+            break
+        end
+    end
+    if per == 1 then
+        st.class = "static"
+        st.period = nil
+    elseif per then
+        st.class = "jitter"
+        st.period = per
+    elseif flips / (n - 1) > 0.35 then
+        st.class = "random"
+        st.period = nil
+    else
+        st.class = "unknown"
+        st.period = nil
+    end
+end
+
+local function scoreCandidates(st, p, tc, vis, animOff, an, inf, speed, free, profile, stateKey)
+    local list = {}
+
+    local function add(off, reason, base)
+        if type(off) ~= "number" then return end
+        off = clampN(norm(off), -86, 86)
+        for _, c in ipairs(list) do
+            if math.abs(c.off - off) < 3 then
+                if base > c.score then
+                    c.score = base
+                    c.reason = reason
+                end
+                return
+            end
+        end
+        list[#list + 1] = { off = off, reason = reason, score = base }
+    end
+
+    local sg = 1
+    if math.abs(animOff) >= 10 then
+        sg = sgn(animOff)
+    elseif free ~= 0 then
+        sg = free
+    end
+
+    if profile then
+        add(sg * 86, "nm86", 90)
+        add(-sg * 86, "nm-86", 70)
+        add(sg * 58, "nm58", 60)
+        add(-sg * 58, "nm-58", 50)
+    else
+        add(0, "visual", 25)
+        add(58, "v+58", 55)
+        add(-58, "v-58", 55)
+        add(86, "v+86", 40)
+        add(-86, "v-86", 40)
+        add(animOff, "anim", 62)
+
+        local okL, lbyDeg = pcall(entity.get_player_lby_deg, p)
+        if not okL or type(lbyDeg) ~= "number" then lbyDeg = inf.lby end
+        if type(lbyDeg) == "number" then
+            add(norm(lbyDeg - vis), "lby", 60)
+            local okT, twist = pcall(entity.get_player_twist_deg, p)
+            if okT and type(twist) == "number" then
+                add(norm(lbyDeg + twist - vis), "lby+tw", 65)
+                add(norm(lbyDeg - twist - vis), "lby-tw", 65)
+            end
+        end
+        if type(an.goal_feet_yaw) == "number" then add(norm(an.goal_feet_yaw - vis), "feet", 55) end
+        if type(an.torso_yaw) == "number" then add(norm(an.torso_yaw - vis), "torso", 50) end
+
+        if free ~= 0 then
+            add(free * 58, "free58", 58)
+            add(free * 86, "free86", 50)
+        end
+
+        add(-animOff, "anim_inv", 35)
+        if speed > 20 and inf.velocity ~= nil then
+            local okV, sd = pcall(function()
+                local dir = yawVec(vis)
+                return inf.velocity.X * dir.Z - inf.velocity.Z * dir.X
+            end)
+            if okV and type(sd) == "number" and math.abs(sd) > 2 then
+                add(sgn(sd) * 58, "strafe", 58)
+            end
+        end
+
+        if st.class == "jitter" and st.period then
+            local pr = st.sgn[#st.sgn + 1 - st.period]
+            if pr and pr ~= 0 then add(pr * clampN(st.mag, 30, 86), "period", 90) end
+        end
+
+        if UI.aggr:get() then
+            for _, v in ipairs(SWEEP) do add(v, "sweep", 30) end
+        end
+    end
+
+    if UI.stateMem:get() then
+        local m = st.mem[stateKey]
+        if m ~= nil and (st.memN[stateKey] or 0) >= 1 then add(m, "memory", 85) end
+    end
+    if st.lastHit ~= nil then
+        add(st.lastHit, "last_hit", 80)
+        add(st.lastHit - 15, "last_hit-15", 55)
+        add(st.lastHit + 15, "last_hit+15", 55)
+        add(st.lastHit - 30, "last_hit-30", 40)
+        add(st.lastHit + 30, "last_hit+30", 40)
+    end
+    if st.lastMiss ~= nil then
+        add(-st.lastMiss, "anti_miss", 60)
+        add(-st.lastMiss - 30, "anti_miss-30", 45)
+        add(-st.lastMiss + 30, "anti_miss+30", 45)
+    end
+
+    if st.jit >= UI.jitLimit:get() then
+        local pv = st.par[tc % 2]
+        if pv ~= nil then add(pv, "parity", 88) end
+    end
+
+    local span = UI.banTime:get() * 64
+    local learn = UI.learn:get()
+    local rate = UI.learnRate:get() / 50
+    local still = UI.lbyPrio:get() and speed < 5
+    local moving = speed > 20
+    local lbyW = UI.lbyW:get() * 0.5
+    local visW = UI.visW:get() * 0.5
+
+    for _, c in ipairs(list) do
+        if learn then
+            local g = groupOf(c.reason)
+            local gp = globalPrior(g)
+            local rs = st.rstat[g]
+            local rp = gp
+            if rs then rp = (rs.h + 4 * gp) / (rs.h + rs.m + 4) end
+            c.score = c.score + (rp - 0.5) * 60 * rate
+            local sb = st.stat[bucket(c.off)]
+            if sb then
+                local pb = (sb.h + 2 * rp) / (sb.h + sb.m + 2)
+                c.score = c.score + (pb - 0.5) * 60 * rate
+            end
+        end
+        if isBad(st, c.off, tc, span) then c.score = c.score - 70 end
+        if still and string.find(c.reason, "lby", 1, true) then c.score = c.score + lbyW end
+        if moving and (c.reason == "visual" or c.reason == "anim" or c.reason == "feet") then
+            c.score = c.score + visW
+        end
+    end
+
+    table.sort(list, function(a, b) return a.score > b.score end)
+    return list
+end
+
+local V5_FAMILY = {
+    lby = "lby", ["lby+tw"] = "lby", ["lby-tw"] = "lby", lbywin = "lby",
+    anim = "anim", feet = "anim", torso = "anim", anim_inv = "inv",
+    memory = "hist", last_hit = "hist", ["last_hit-15"] = "hist", ["last_hit+15"] = "hist",
+    ["last_hit-30"] = "hist", ["last_hit+30"] = "hist", lock = "hist",
+    period = "pat", parity = "pat", mk = "pat",
+    strafe = "vel", vel = "vel",
+    free58 = "free", free86 = "free",
+    spin0 = "spin", flick = "spin",
+}
+
+local function v5Family(r)
+    return V5_FAMILY[r] or r
+end
+
+local function v5State(st)
+    local V = st.v5
+    if not V then
+        V = {
+            seq = {}, trans = {}, trackTick = -1,
+            lbyVal = nil, lbyAt = nil, lbyGap = 1.1, lbyWin = false,
+            lastVis = nil, dVis = 0, spinAcc = 0, spin = false, flickAt = -100,
+            sideVel = 0, acc = 0, lastSd = nil,
+            lock = nil, lockN = 0, lockLast = nil, hitStreak = 0, hitAt = -100,
+            missByReason = {}, memT = {}, air = false, tag = "-",
+            pitchHist = {}, pitchBad = false, pitchNow = nil,
+            pitchStat = { [1] = { h = 0, m = 0 }, [2] = { h = 0, m = 0 } },
+        }
+        st.v5 = V
+    end
+    return V
+end
+
+local function v5Sign(a)
+    if a >= 8 then return 1 end
+    if a <= -8 then return -1 end
+    return 0
+end
+
+local function v5Learn(V)
+    local seq = V.seq
+    local n = #seq
+    if n < 3 then return end
+    local key = (seq[n - 2] + 1) * 3 + (seq[n - 1] + 1)
+    local row = V.trans[key]
+    if not row then
+        row = { 0, 0, 0 }
+        V.trans[key] = row
+    end
+    local idx = seq[n] + 2
+    row[idx] = row[idx] + 1
+    if row[1] + row[2] + row[3] > 40 then
+        row[1] = row[1] * 0.5
+        row[2] = row[2] * 0.5
+        row[3] = row[3] * 0.5
+    end
+end
+
+local function v5Predict(V)
+    local seq = V.seq
+    local n = #seq
+    if n < 3 then return nil, 0 end
+    local key = (seq[n - 1] + 1) * 3 + (seq[n] + 1)
+    local row = V.trans[key]
+    if not row then return nil, 0 end
+    local total = row[1] + row[2] + row[3]
+    if total < 4 then return nil, 0 end
+    local best = 1
+    for i = 2, 3 do
+        if row[i] > row[best] then best = i end
+    end
+    return best - 2, row[best] / total
+end
+
+local function v5Track(st, p, inf, tc, now, vis, animOff, speed, stateKey)
+    local V = v5State(st)
+    if V.trackTick == tc then return V end
+    V.trackTick = tc
+
+    local seq = V.seq
+    seq[#seq + 1] = v5Sign(animOff)
+    if #seq > 48 then table.remove(seq, 1) end
+    v5Learn(V)
+
+    if V.lastVis ~= nil then
+        local d = norm(vis - V.lastVis)
+        V.dVis = d
+        if math.abs(d) > 110 then V.flickAt = tc end
+        local push = 0
+        if math.abs(d) > 12 then push = d end
+        V.spinAcc = V.spinAcc * 0.85 + push
+        V.spin = math.abs(V.spinAcc) > 120
+    end
+    V.lastVis = vis
+
+    local okL, lby = pcall(entity.get_player_lby_deg, p)
+    if okL and type(lby) == "number" then
+        if speed < 5 then
+            if V.lbyVal ~= nil and angDist(lby, V.lbyVal) > 1 then
+                if V.lbyAt then
+                    local gap = now - V.lbyAt
+                    if gap > 0.5 and gap < 2 then
+                        V.lbyGap = V.lbyGap * 0.7 + gap * 0.3
+                    end
+                end
+                V.lbyAt = now
+            end
+        else
+            V.lbyAt = nil
+        end
+        V.lbyVal = lby
+    end
+    V.lbyWin = false
+    if speed < 5 and V.lbyAt then
+        local phase = (now - V.lbyAt) % V.lbyGap
+        if phase < 0.12 or phase > V.lbyGap - 0.06 then
+            V.lbyWin = true
+        end
+    end
+
+    local okV, sd = pcall(function()
+        local dir = yawVec(vis)
+        return inf.velocity.X * dir.Z - inf.velocity.Z * dir.X
+    end)
+    if okV and type(sd) == "number" then
+        if V.lastSd ~= nil then
+            V.acc = V.acc * 0.6 + (sd - V.lastSd) * 0.4
+        end
+        V.lastSd = sd
+        V.sideVel = sd
+    end
+
+    local decay = UI.v5Decay:get()
+    for k, t in pairs(V.memT) do
+        if now - t > decay then
+            st.mem[k] = nil
+            st.memN[k] = 0
+            V.memT[k] = nil
+        end
+    end
+
+    local sk = string.lower(tostring(stateKey))
+    V.air = string.find(sk, "jump", 1, true) ~= nil
+        or string.find(sk, "air", 1, true) ~= nil
+        or string.find(sk, "fall", 1, true) ~= nil
+    return V
+end
+
+local function v5Enhance(list, st, p, tc, now, vis, animOff, inf, speed, stateKey, profile)
+    if profile then return list end
+    local V = v5State(st)
+    local span = UI.banTime:get() * 64
+    local learn = UI.learn:get()
+    local rate = UI.learnRate:get() / 50
+
+    local function adjust(c)
+        if learn then
+            local g = groupOf(c.reason)
+            local gp = globalPrior(g)
+            local rs = st.rstat[g]
+            local rp = gp
+            if rs then rp = (rs.h + 4 * gp) / (rs.h + rs.m + 4) end
+            c.score = c.score + (rp - 0.5) * 60 * rate
+            local sb = st.stat[bucket(c.off)]
+            if sb then
+                local pb = (sb.h + 2 * rp) / (sb.h + sb.m + 2)
+                c.score = c.score + (pb - 0.5) * 60 * rate
+            end
+        end
+        if isBad(st, c.off, tc, span) then c.score = c.score - 70 end
+    end
+
+    local function add(off, reason, base)
+        if type(off) ~= "number" then return end
+        off = clampN(norm(off), -86, 86)
+        local c = { off = off, reason = reason, score = base, sup = 0 }
+        adjust(c)
+        for _, e in ipairs(list) do
+            if math.abs(e.off - off) < 3 then
+                if c.score > e.score then
+                    e.score = c.score
+                    e.reason = reason
+                end
+                return
+            end
+        end
+        list[#list + 1] = c
+    end
+
+    if UI.v5Lock:get() and V.lock ~= nil and V.lockN >= 2 then
+        add(V.lock, "lock", 105)
+    end
+
+    if UI.v5Markov:get() then
+        local sg, pr = v5Predict(V)
+        if sg ~= nil and sg ~= 0 and pr >= 0.55 then
+            add(sg * clampN(st.mag, 30, 86), "mk", 60 + pr * 40)
+        end
+    end
+
+    if UI.v5Lby:get() and V.lbyWin and V.lbyVal ~= nil then
+        add(norm(V.lbyVal - vis), "lbywin", 96)
+    end
+
+    if UI.v5Vel:get() and speed > 20 and math.abs(V.acc) > 3 then
+        add(sgn(V.acc) * 58, "vel", 64)
+    end
+
+    if UI.v5Spin:get() then
+        if V.spin then
+            add(0, "spin0", 70)
+        end
+        if tc - V.flickAt < 6 then
+            add(animOff, "flick", 75)
+        end
+    end
+
+    if st.miss >= 3 then
+        local step = UI.v5Step:get()
+        local shift = (st.miss * 37) % step
+        local a = -86 + shift
+        while a <= 86 do
+            add(a, "v5sweep", 40)
+            a = a + step
+        end
+    end
+
+    if UI.v5Vote:get() then
+        for i = 1, #list do
+            local a = list[i]
+            a.sup = 0
+            for j = 1, #list do
+                if i ~= j then
+                    local b = list[j]
+                    if angDist(a.off, b.off) < 10 and v5Family(a.reason) ~= v5Family(b.reason) then
+                        a.sup = a.sup + 1
+                    end
+                end
+            end
+            a.score = a.score + 5 * math.min(a.sup, 3)
+        end
+    end
+
+    if V.air then
+        for _, c in ipairs(list) do
+            local f = v5Family(c.reason)
+            if f == "lby" then
+                c.score = c.score - 15
+            elseif f == "anim" then
+                c.score = c.score + 10
+            end
+        end
+    end
+
+    table.sort(list, function(a, b) return a.score > b.score end)
+    local top = list[1]
+    if top then
+        V.tag = tostring(top.reason) .. "/" .. tostring(top.sup or 0)
+    end
+    return list
+end
+
+local function v5Ladder(st, baim, safe, pitch, conf, tc)
+    local V = v5State(st)
+    local m = st.miss
+    if UI.v5Peek:get() and K.peekFresh(st, tc) then
+        safe = true
+    end
+    if V.spin or (tc - V.flickAt < 6) then
+        baim = true
+        safe = true
+    end
+    if m >= 1 and conf < 55 then safe = true end
+    if m >= 2 then baim = true end
+    if m >= 3 then
+        safe = true
+        if pitch == nil then pitch = ({ -89, 89 })[(m % 2) + 1] end
+    end
+    if m >= 5 then
+        baim = true
+        safe = true
+        pitch = 0
+    end
+    if UI.v5Lock:get() and V.lock ~= nil and V.lockN >= 2 and m == 0 and conf >= 70 and not st.smart and not V.spin then
+        baim = false
+        safe = false
+    end
+    return baim, safe, pitch
+end
+
+K.pitchScan = function(V, ep)
+    if type(ep) ~= "number" then
+        V.pitchBad = false
+        return
+    end
+    local h = V.pitchHist
+    h[#h + 1] = ep
+    if #h > 8 then table.remove(h, 1) end
+    local swing = 0
+    for i = 2, #h do
+        local d = math.abs(h[i] - h[i - 1])
+        if d > swing then swing = d end
+    end
+    V.pitchBad = math.abs(ep) > 89.5 or swing > 60
+end
+
+K.pitchPick = function(V)
+    local a = V.pitchStat[1]
+    local b = V.pitchStat[2]
+    local ra = (a.h + 1) / (a.h + a.m + 2)
+    local rb = (b.h + 1) / (b.h + b.m + 2)
+    if rb > ra then return 89 end
+    return -89
+end
+
+K.pitchLearn = function(V, hit)
+    local idx = nil
+    if V.pitchNow == -89 then
+        idx = 1
+    elseif V.pitchNow == 89 then
+        idx = 2
+    end
+    if not idx then return end
+    local s = V.pitchStat[idx]
+    if hit then s.h = s.h + 1 else s.m = s.m + 1 end
+end
+
+K.hbFallback = function(st, p, profile)
+    local want = UI.v5On:get() and UI.v5Hb:get() and not profile and st.miss >= 3
+    if want and not st.hbFb then
+        st.hbFb = true
+        pcall(plist.set, p, "Override hitboxes", { "chest", "pelvis" })
+    elseif not want and st.hbFb then
+        st.hbFb = false
+        pcall(plist.set, p, "Override hitboxes", { "head", "chest", "pelvis" })
+    end
+end
+
+K.lodSkip = function(p, eye, tc, fh)
+    if fh or not eye or not UI.v5Lod:get() then return false end
+    local pos = entity.get_player_position(p)
+    if not pos then return false end
+    if (pos - eye).Magnitude <= UI.v5LodDist:get() then return false end
+    local t = rage.get_target()
+    if t and t.player == p then return false end
+    return (tc + (entity.get_player_slot(p) or 0)) % 2 ~= 0
+end
+
+K.v5Hit = function(st, off, state)
+    if not UI.v5On:get() then return end
+    local V = v5State(st)
+    local now = globals.curtime()
+    V.hitAt = now
+    V.hitStreak = V.hitStreak + 1
+    K.pitchLearn(V, true)
+    if off ~= nil then
+        if V.lockLast ~= nil and angDist(V.lockLast, off) < 7 then
+            V.lockN = V.lockN + 1
+        else
+            V.lockN = 1
+        end
+        V.lockLast = off
+        V.lock = off
+        V.memT[state or "Stand"] = now
+    end
+end
+
+K.v5Miss = function(st, e)
+    if not UI.v5On:get() then return end
+    local V = v5State(st)
+    local r = (e and e.reason) or "resolver"
+    V.missByReason[r] = (V.missByReason[r] or 0) + 1
+    if r == "resolver" then
+        V.hitStreak = 0
+        V.lockN = 0
+        V.lock = nil
+        K.pitchLearn(V, false)
+    end
+end
+
+K.v5Round = function(st)
+    st.hbFb = nil
+    local V = st.v5
+    if not V then return end
+    V.lock = nil
+    V.lockN = 0
+    V.lockLast = nil
+    V.hitStreak = 0
+    V.lbyAt = nil
+    V.lbyVal = nil
+    V.flickAt = -100
+    V.spinAcc = 0
+    V.spin = false
+    V.lastVis = nil
+    V.lastSd = nil
+    V.memT = {}
+    V.peekAt = nil
+    V.seen = false
+    V.pitchHist = {}
+    V.pitchBad = false
+    V.pitchNow = nil
+end
+
+K.autoSaveAt = nil
+K.autoSaveTick = function(now)
+    if not UI.autoSave:get() then
+        K.autoSaveAt = nil
+        return
+    end
+    if not K.autoSaveAt then
+        K.autoSaveAt = now
+        return
+    end
+    if now - K.autoSaveAt < UI.autoSaveInt:get() then return end
+    K.autoSaveAt = now
+    pcall(saveCfg)
+end
+
+K.selfTest = function()
+    local need = {
+        { "rage", rage, { "shift_ticks", "get_target", "get_damage", "override_min_damage", "override_hitchance", "is_double_tap_charged", "reset" } },
+        { "aa", aa, { "override_yaw", "override_pitch", "override_inverter", "override_desync_limits", "unchoke", "reset", "get_info" } },
+        { "plist", plist, { "set", "reset_all" } },
+        { "entity", entity, { "get_enemies", "get_anim_state", "get_info", "get_player_position", "get_player_hitbox_position", "get_local_player" } },
+        { "trace", trace, { "line" } },
+        { "client", client, { "set_event_callback", "eye_position", "log" } },
+        { "globals", globals, { "tickcount", "curtime", "realtime" } },
+    }
+    local missing = {}
+    for _, grp in ipairs(need) do
+        for _, fname in ipairs(grp[3]) do
+            if type(grp[2]) ~= "table" or grp[2][fname] == nil then
+                missing[#missing + 1] = grp[1] .. "." .. fname
+            end
+        end
+    end
+    if #missing > 0 then
+        print("[gpt.win] missing API: " .. table.concat(missing, ", "))
+    else
+        print("[gpt.win] self-test ok")
+    end
+    return missing
+end
+
+local function resolveEnemy(p, tc, eye, useRes, fh)
+    local slot = entity.get_player_slot(p) or p
+    local st = stateOf(slot)
+    local inf = entity.get_info(p)
+    local an = entity.get_anim_state(p)
+    if not inf or not an then return end
+
+    if not st.named then
+        st.named = true
+        st.name = inf.name
+        local saved = st.name and NAMEDB[st.name]
+        if saved and type(saved.rstat) == "table" then st.rstat = saved.rstat end
+    end
+
+    if UI.scanHB:get() and tc % 16 == 0 and not st.hbFb then
+        pcall(plist.set, p, "Override hitboxes", { "head", "chest", "pelvis" })
+    end
+
+    if fh then
+        plist.set(p, "Force body yaw", true)
+        plist.set(p, "Force body yaw absolute", K.xFhAngle(st))
+        plist.set(p, "Force pitch", true)
+        plist.set(p, "Force pitch value", -89)
+        plist.set(p, "Override safe point", "Force")
+        plist.set(p, "Override prefer body aim", "-")
+        return
+    end
+
+    local mode = UI.resMode:get()
+    local nmProfile = st.nm and UI.nmRes:get()
+    local effMode = nmProfile and "Anti-Nightmare" or mode
+    if effMode == "Stock" then useRes = false end
+    if not useRes then return end
+
+    local profile = (effMode == "Anti-Nightmare")
+    local stateKey = inf.state or "Stand"
+    st.lastState = stateKey
+
+    local vis = an.eye_angles_y or inf.yaw or 0
+    sampleHistory(st, tc, vis)
+
+    local animOff = an.desync
+    if type(animOff) ~= "number" then
+        animOff = norm((an.goal_feet_yaw or inf.lby or vis) - vis)
+    end
+    animOff = clampN(animOff, -86, 86)
+
+    classify(st, tc, animOff)
+    local speed = inf.speed or 0
+    local v5 = UI.v5On:get()
+    if v5 then
+        pcall(v5Track, st, p, inf, tc, globals.curtime(), vis, animOff, speed, stateKey)
+        pcall(K.pitchScan, v5State(st), an.eye_angles_x)
+        if UI.v5Peek:get() and eye then
+            pcall(K.peekTrack, st, eye, p, tc)
+        end
+    end
+    local free = 0
+    if UI.safePeek:get() then free = freeSide(st, tc, eye, p) end
+    local jittery = UI.jitDetect:get() and (st.jit >= UI.jitLimit:get() or st.class == "random")
+
+    local off
+    local conf = 100
+    local scored = false
+    if effMode == "Brute" then
+        off = BRUTE[st.stage]
+        st.reason = "brute"
+    elseif effMode == "Animstate" then
+        off = animOff
+        st.reason = "anim"
+    else
+        local list = scoreCandidates(st, p, tc, vis, animOff, an, inf, speed, free, profile, stateKey)
+        if v5 then
+            local okE, enhanced = pcall(v5Enhance, list, st, p, tc, globals.curtime(), vis, animOff, inf, speed, stateKey, profile)
+            if okE and type(enhanced) == "table" then list = enhanced end
+        end
+        do
+            local ok6, l6 = pcall(K.r6Enhance, list, st, p, tc, globals.curtime(), vis, animOff, inf, speed, stateKey, profile)
+            if ok6 and type(l6) == "table" then list = l6 end
+        end
+        st.dbg = {}
+        for i = 1, math.min(3, #list) do
+            st.dbg[i] = string.format("%s %+d %d", list[i].reason, math.floor(list[i].off + 0.5), math.floor(list[i].score + 0.5))
+        end
+        local best = list[1]
+        if best then
+            off = best.off
+            st.reason = best.reason
+            local second = list[2]
+            local gap = second and (best.score - second.score) or 20
+            conf = clampN(30 + gap * 2 + (best.score - 50) * 0.6, 0, 100)
+            conf = conf * (1 - math.min(st.miss * 0.08, 0.5))
+            scored = true
+        else
+            off = animOff
+            st.reason = "anim"
+        end
+    end
+    do
+        local okC, nc = pcall(K.r6Calib, st, conf)
+        if okC and type(nc) == "number" then conf = nc end
+    end
+    st.conf = conf
+
+    local unsure = scored and conf < UI.minConf:get()
+
+    local baim = st.miss >= UI.baimAfter:get()
+    if UI.smartBaim:get() and eye then
+        if tc - st.smartTick >= 4 then
+            st.smartTick = tc
+            local hp = entity.get_player_health(p) or 100
+            local dh = dmgTo(eye, p, "head")
+            local dc = dmgTo(eye, p, "chest")
+            local dp = dmgTo(eye, p, "pelvis")
+            st.smart = (math.max(dc, dp) >= hp) and (dh < hp)
+        end
+    else
+        st.smart = false
+    end
+    baim = baim or st.smart
+    if jittery and st.miss >= 1 then baim = true end
+    if unsure and st.miss >= 1 then baim = true end
+
+    local safe = false
+    local pitch = nil
+    if profile then
+        baim = true
+        safe = true
+        pitch = -89
+    else
+        if unsure then safe = true end
+        if jittery and st.miss >= 1 then safe = true end
+        if st.miss >= UI.baimAfter:get() + 1 then safe = true end
+        if UI.forcePitch:get() then pitch = -89 end
+        if not pitch and UI.autoPitch:get() and st.miss >= 2 then
+            pitch = ({ -89, 89, 0 })[(st.miss % 3) + 1]
+        end
+    end
+
+    if v5 and UI.v5Ladder:get() and not profile then
+        local okL, nb, ns, np = pcall(v5Ladder, st, baim, safe, pitch, conf, tc)
+        if okL then
+            baim = nb
+            safe = ns
+            pitch = np
+        end
+    end
+
+    if v5 and not profile then
+        local V5 = st.v5
+        if V5 then
+            if UI.v5Pitch:get() and V5.pitchBad and pitch == nil then
+                pitch = K.pitchPick(V5)
+            end
+            V5.pitchNow = pitch
+        end
+    end
+    K.hbFallback(st, p, profile)
+    pcall(K.r6Hitbox, st, p, profile)
+
+    if UI.noOcc:get() and not profile and eye then
+        local pos = entity.get_player_position(p)
+        if pos and not clear(eye, pos, p) then
+            baim = false
+            safe = false
+        end
+    end
+
+    st.lastOff = off
+    plist.set(p, "Force body yaw", true)
+    plist.set(p, "Override yaw offset", off)
+    if pitch then
+        plist.set(p, "Force pitch", true)
+        plist.set(p, "Force pitch value", pitch)
+    else
+        plist.set(p, "Force pitch", false)
+    end
+    plist.set(p, "Override prefer body aim", baim and "Force" or "-")
+    plist.set(p, "Override safe point", safe and "Force" or "-")
+end
+
+K.fire = { t = 0, hp = nil, hits = 0, boost = 0 }
+
+K.fireBurn = function(now)
+    local F = K.fire
+    if now - F.t < 0.5 then return end
+    F.t = now
+    local hp = S.hp
+    if F.hp ~= nil and hp < F.hp and not T.on then
+        F.hits = F.hits + 1
+    else
+        F.hits = math.max(0, F.hits - 1)
+    end
+    F.hp = hp
+    if F.hits >= 2 then
+        F.boost = now + 3
+        F.hits = 0
+    end
+end
+
+K.rotY = function(v, deg)
+    local r = math.rad(deg)
+    local c = math.cos(r)
+    local s2 = math.sin(r)
+    return Vector3.new(v.X * c - v.Z * s2, v.Y, v.X * s2 + v.Z * c)
+end
+
+K.escape = function(pos, dir)
+    local from = pos + Vector3.new(0, 2, 0)
+    for _, a in ipairs({ 0, 40, -40, 80, -80, 130, -130 }) do
+        local d = K.rotY(dir, a)
+        local frac = trace.line(from, from + d * 6)
+        if frac >= 1.0 then return d end
+    end
+    return dir
+end
+
+K.smartRage = function(eye)
+    if not eye then return nil end
+    if not (UI.amdOn:get() or UI.dhcOn:get() or UI.wpOn:get()) then return nil end
+    local t = rage.get_target()
+    if not t or not t.player or not alive(t.player) then return nil end
+    local p = t.player
+    local out = {}
+    if UI.amdOn:get() then
+        local hp = entity.get_player_health(p) or 100
+        out.md = clampN(math.min(hp, UI.amdMax:get()), 1, 100)
+    end
+    if UI.dhcOn:get() then
+        local pos = entity.get_player_position(p)
+        if pos then
+            local near = UI.dhcNear:get()
+            local far = UI.dhcFar:get()
+            local k = clampN((pos - eye).Magnitude / UI.dhcRange:get(), 0, 1)
+            out.hc = math.floor(near + (far - near) * k + 0.5)
+        end
+    end
+    if UI.wpOn:get() then
+        local grp = K.weaponGroup()
+        if grp == "sniper" then
+            out.md = out.md or UI.wpSniperMd:get()
+            out.hc = out.hc and math.min(out.hc, UI.wpSniperHc:get()) or UI.wpSniperHc:get()
+        elseif grp == "pistol" then
+            out.md = out.md or UI.wpPistolMd:get()
+            out.hc = out.hc and math.min(out.hc, UI.wpPistolHc:get()) or UI.wpPistolHc:get()
+        end
+    end
+    return out
+end
+
+K.weaponGroup = function()
+    local w = weapon.get_active()
+    if not w then return "other" end
+    local ty = string.lower(tostring(w.type or ""))
+    local nm = string.lower(tostring(w.name or ""))
+    if string.find(ty, "sniper", 1, true) or string.find(nm, "awp", 1, true) or w.id == "Scout" then
+        return "sniper"
+    end
+    if string.find(ty, "pistol", 1, true) then
+        return "pistol"
+    end
+    return "other"
+end
+
+K.dump = function()
+    print("[gpt.win] resolver dump")
+    for slot, st in pairs(R) do
+        local tag = st.v5 and st.v5.tag or "-"
+        local hit = st.lastHit and tostring(math.floor(st.lastHit + 0.5)) or "-"
+        local miss = st.lastMiss and tostring(math.floor(st.lastMiss + 0.5)) or "-"
+        print(string.format("  slot %s %s | class %s mag %.0f | miss %d | conf %d | reason %s | v5 %s | hit %s | miss %s | jit %.0f",
+            tostring(slot), tostring(st.name or "?"), tostring(st.class), st.mag, st.miss,
+            math.floor(st.conf + 0.5), tostring(st.reason), tostring(tag), hit, miss, st.jit))
+        for state, off in pairs(st.mem) do
+            print(string.format("    memory %s -> %d (x%d)", tostring(state), math.floor(off + 0.5), st.memN[state] or 0))
+        end
+    end
+    local keys = {}
+    for g, v in pairs(GR) do
+        keys[#keys + 1] = { g, v.h or 0, v.m or 0 }
+    end
+    table.sort(keys, function(a, b) return (a[2] + a[3]) > (b[2] + b[3]) end)
+    for i = 1, math.min(8, #keys) do
+        print(string.format("  prior %s hit %d miss %d", tostring(keys[i][1]), keys[i][2], keys[i][3]))
+    end
+    print(string.format("  tuner level %d | errors %d", K.tune.level, ERR.count))
+end
+
+K.tune = { hits = 0, total = 0, level = 0, base = nil }
+
+K.RES_PRESETS = {
+    Balanced = {
+        resMode = "Custom gpt win", baimAfter = 2, smartBaim = true, stateMem = true, lbyPrio = true,
+        safePeek = true, jitDetect = true, jitLimit = 55, banTime = 4, learn = true, learnRate = 35,
+        minConf = 40, lbyW = 60, visW = 40, aggr = false, autoPitch = true, noOcc = true,
+        v5Step = 22, v5Decay = 40,
+    },
+    Aggressive = {
+        resMode = "Custom gpt win", baimAfter = 3, smartBaim = true, stateMem = true, lbyPrio = true,
+        safePeek = true, jitDetect = true, jitLimit = 45, banTime = 3, learn = true, learnRate = 55,
+        minConf = 25, lbyW = 50, visW = 50, aggr = true, autoPitch = true, noOcc = true,
+        v5Step = 15, v5Decay = 25,
+    },
+    Safe = {
+        resMode = "Custom gpt win", baimAfter = 1, smartBaim = true, stateMem = true, lbyPrio = true,
+        safePeek = true, jitDetect = true, jitLimit = 65, banTime = 6, learn = true, learnRate = 25,
+        minConf = 55, lbyW = 70, visW = 30, aggr = false, autoPitch = false, noOcc = true,
+        v5Step = 30, v5Decay = 60,
+    },
+    ["Jitter Hunter"] = {
+        resMode = "Custom gpt win", baimAfter = 2, smartBaim = true, stateMem = true, lbyPrio = false,
+        safePeek = true, jitDetect = true, jitLimit = 30, banTime = 5, learn = true, learnRate = 45,
+        minConf = 30, lbyW = 30, visW = 60, aggr = false, autoPitch = true, noOcc = true,
+        v5Step = 18, v5Decay = 30,
+    },
+    ["Brute Focus"] = {
+        resMode = "Brute", baimAfter = 2, smartBaim = true, stateMem = false, learn = false,
+        banTime = 2, aggr = true, autoPitch = true, v5Step = 20,
+    },
+}
+
+K.applyResPreset = function(name)
+    local pr = K.RES_PRESETS[name]
+    if not pr then return end
+    for key, val in pairs(pr) do
+        local el = UI[key]
+        if el then pcall(el.set, el, val, true) end
+    end
+    K.tune.level = 0
+    K.tune.base = nil
+    K.tune.hits = 0
+    K.tune.total = 0
+end
+
+K.tunerRecord = function(hit)
+    if not UI.tunerOn:get() then return end
+    local W = K.tune
+    W.total = W.total + 1
+    if hit then W.hits = W.hits + 1 end
+    if W.total < UI.tunerWindow:get() then return end
+    local acc = W.hits / W.total * 100
+    W.hits = 0
+    W.total = 0
+    local lvl = W.level
+    if acc < UI.tunerLow:get() then
+        lvl = math.min(lvl + 1, 3)
+    elseif acc >= UI.tunerHigh:get() then
+        lvl = math.max(lvl - 1, 0)
+    end
+    if lvl == W.level then return end
+    if W.level == 0 and lvl > 0 then
+        W.base = {
+            learnRate = UI.learnRate:get(), minConf = UI.minConf:get(),
+            baimAfter = UI.baimAfter:get(), aggr = UI.aggr:get(),
+        }
+    end
+    W.level = lvl
+    local b = W.base
+    if lvl == 0 and b then
+        for k, v in pairs(b) do
+            pcall(UI[k].set, UI[k], v, true)
+        end
+        W.base = nil
+    elseif b then
+        pcall(UI.learnRate.set, UI.learnRate, clampN(b.learnRate + lvl * 15, 1, 100), true)
+        pcall(UI.minConf.set, UI.minConf, clampN(b.minConf - lvl * 8, 5, 100), true)
+        pcall(UI.aggr.set, UI.aggr, b.aggr or lvl >= 2, true)
+        pcall(UI.baimAfter.set, UI.baimAfter, clampN(b.baimAfter - (lvl >= 3 and 1 or 0), 1, 5), true)
+    end
+    pcall(client.notify, "gpt.win", string.format("Resolver tuner level %d (%d%% acc)", lvl, math.floor(acc + 0.5)), 2.5, false)
+end
+
+K.stat = { hits = 0, misses = 0, byMiss = {}, byBox = {}, byEnemy = {}, log = {} }
+K.round = { h = 0, m = 0 }
+
+K.peekTrack = function(st, eye, p, tc)
+    local V = v5State(st)
+    if tc - (V.visTick or -100) < 3 then return end
+    V.visTick = tc
+    local pos = entity.get_player_position(p)
+    local seen = pos ~= nil and clear(eye, pos, p)
+    if seen and not V.seen then V.peekAt = tc end
+    V.seen = seen
+end
+
+K.peekFresh = function(st, tc)
+    local V = st.v5
+    if not V or V.peekAt == nil then return false end
+    return tc - V.peekAt <= UI.v5PeekTicks:get()
+end
+
+K.bumpEnemy = function(slot, hit)
+    local name = K.slotName(slot)
+    local row = K.stat.byEnemy[name]
+    if not row then
+        row = { h = 0, m = 0 }
+        K.stat.byEnemy[name] = row
+    end
+    if hit then row.h = row.h + 1 else row.m = row.m + 1 end
+end
+
+K.statBg = Drawing.new("Square")
+K.statBg.Color = Color3.fromRGB(20, 20, 25)
+K.statBg.Filled = true
+K.statBg.Rounding = 6
+K.statBg.Transparency = 0.6
+K.statBg.Visible = false
+
+K.statText = Drawing.new("Text")
+K.statText.Size = 12
+K.statText.Color = Color3.fromRGB(255, 255, 255)
+K.statText.Outline = true
+K.statText.OutlineColor = Color3.fromRGB(0, 0, 0)
+K.statText.Visible = false
+
+K.logText = {}
+for i = 1, 10 do
+    local t = Drawing.new("Text")
+    t.Size = 13
+    t.Outline = true
+    t.OutlineColor = Color3.fromRGB(0, 0, 0)
+    t.Visible = false
+    K.logText[i] = t
+end
+
+K.ht2 = {}
+
+K.hudText2 = function(slot)
+    local t = K.ht2[slot]
+    if not t then
+        t = Drawing.new("Text")
+        t.Size = 11
+        t.Center = true
+        t.Outline = true
+        t.OutlineColor = Color3.fromRGB(0, 0, 0)
+        t.Color = Color3.fromRGB(190, 190, 255)
+        t.Visible = false
+        K.ht2[slot] = t
+    end
+    return t
+end
+
+K.slotName = function(slot)
+    local st = slot ~= nil and R[slot] or nil
+    if st and st.name then return st.name end
+    return "#" .. tostring(slot)
+end
+
+K.pushLog = function(text, r, g, b)
+    local log = K.stat.log
+    log[#log + 1] = { text = text, t = globals.curtime(), c = Color3.fromRGB(r, g, b) }
+    while #log > 10 do
+        table.remove(log, 1)
+    end
+end
+
+K.draw = function()
+    local now = globals.curtime()
+    if UI.statOn:get() then
+        local s2 = K.stat
+        local total = s2.hits + s2.misses
+        local acc = 0
+        if total > 0 then acc = math.floor(s2.hits / total * 100 + 0.5) end
+        local lines = { string.format("Shots %d/%d  acc %d%%", s2.hits, total, acc) }
+        local rows = {}
+        for g, v in pairs(GR) do
+            local n = (v.h or 0) + (v.m or 0)
+            if n >= 3 then rows[#rows + 1] = { g, (v.h or 0) / n * 100, n } end
+        end
+        table.sort(rows, function(a, b) return a[3] > b[3] end)
+        for i = 1, math.min(3, #rows) do
+            lines[#lines + 1] = string.format("%s %d%% (%d)", rows[i][1], math.floor(rows[i][2] + 0.5), rows[i][3])
+        end
+        local parts = {}
+        for r, n in pairs(s2.byMiss) do
+            parts[#parts + 1] = r .. " " .. n
+        end
+        if #parts > 0 then lines[#lines + 1] = "miss: " .. table.concat(parts, " | ") end
+        local boxes = {}
+        for b, n in pairs(s2.byBox) do
+            boxes[#boxes + 1] = { b, n }
+        end
+        table.sort(boxes, function(a, b) return a[2] > b[2] end)
+        if #boxes > 0 then
+            local bt = {}
+            for i = 1, math.min(3, #boxes) do
+                bt[#bt + 1] = boxes[i][1] .. " " .. boxes[i][2]
+            end
+            lines[#lines + 1] = "hits: " .. table.concat(bt, " | ")
+        end
+        local foes = {}
+        for name, row in pairs(s2.byEnemy) do
+            foes[#foes + 1] = { name, row.h, row.h + row.m }
+        end
+        table.sort(foes, function(a, b) return a[3] > b[3] end)
+        for i = 1, math.min(2, #foes) do
+            lines[#lines + 1] = string.format("%s %d/%d", tostring(foes[i][1]), foes[i][2], foes[i][3])
+        end
+        if UI.tunerOn:get() then lines[#lines + 1] = "tuner lvl " .. K.tune.level end
+        local txt = "Statistics\n" .. table.concat(lines, "\n")
+        K.statText.Text = txt
+        K.statText.Position = Vector2.new(20, 190)
+        local m = render.measure_text(txt, 12)
+        K.statBg.Position = Vector2.new(12, 184)
+        K.statBg.Size = Vector2.new(m.X + 16, 14 * (#lines + 1) + 10)
+        K.statBg.Visible = true
+        K.statText.Visible = true
+    else
+        K.statBg.Visible = false
+        K.statText.Visible = false
+    end
+
+    for i = 1, 10 do
+        K.logText[i].Visible = false
+    end
+    if UI.logHud:get() then
+        local keep = UI.logTime:get()
+        local maxn = UI.logMax:get()
+        local log = K.stat.log
+        local shown = 0
+        for i = #log, 1, -1 do
+            local e = log[i]
+            local age = now - e.t
+            if age <= keep and shown < maxn then
+                shown = shown + 1
+                local t = K.logText[shown]
+                t.Text = e.text
+                t.Color = e.c
+                t.Transparency = clampN(1 - (age / keep) ^ 3, 0.05, 1)
+                t.Position = Vector2.new(sw / 2 - 80, sh / 2 + 120 + (shown - 1) * 15)
+                t.Visible = true
+            end
+        end
+    end
+end
+
+applyPreset = function(name)
+    local pr = PRESETS[name]
+    if not pr then return end
+    for key, val in pairs(pr) do
+        local el = UI[key]
+        if el then pcall(el.set, el, val, true) end
+    end
+    LB.target = 0
+    A.inv = (math.random() > 0.5)
+    A.ds = nil
+    DTA.state = 0
+    DTA.side = false
+    resetAAState()
+end
+
+saveCfg = function()
+    local t = {}
+    for k, el in pairs(UI) do
+        if not CFG_SKIP[k] then
+            local ok, v = pcall(el.get, el)
+            if ok and (type(v) == "boolean" or type(v) == "number" or type(v) == "string") then
+                t[k] = v
+            end
+        end
+    end
+    pcall(database.write, "gptwin_v6_" .. tostring(UI.cfgSlot:get()), t)
+    pcall(database.flush)
+    print("[gpt.win] config saved")
+    pcall(client.notify, "gpt.win", "Config saved to slot " .. tostring(UI.cfgSlot:get()), 2, false)
+end
+
+loadCfg = function()
+    local ok, cfg = pcall(database.read, "gptwin_v6_" .. tostring(UI.cfgSlot:get()))
+    if not ok or type(cfg) ~= "table" then
+        print("[gpt.win] no saved config")
+        return
+    end
+    for k, v in pairs(cfg) do
+        local el = UI[k]
+        if el and not CFG_SKIP[k] then pcall(el.set, el, v, true) end
+    end
+    C.key = ""
+    FG.dirty = true
+    resetAAState()
+    print("[gpt.win] config loaded")
+    pcall(client.notify, "gpt.win", "Config loaded from slot " .. tostring(UI.cfgSlot:get()), 2, false)
+end
+
+resetAll = function()
+    applyPreset("Default")
+    for k in pairs(R) do R[k] = nil end
+    pcall(plist.reset_all)
+    pcall(rage.reset)
+    RG.md = nil
+    RG.hc = nil
+    stopOff()
+    print("[gpt.win] reset")
+end
+
+local function saveLearn()
+    for _, st in pairs(R) do
+        if st.name then NAMEDB[st.name] = { rstat = st.rstat } end
+    end
+    pcall(database.write, "gptwin_learn", { gr = GR, names = NAMEDB })
+    pcall(database.flush)
+end
+
+events.on_tick(function(_)
+    local tc = globals.tickcount()
+    local now = globals.curtime()
+
+    syncClantag()
+    safe("autosave", K.autoSaveTick, now)
+
+    local me = lp()
+    if not alive(me) then
+        if S.stopped then stopOff() end
+        UW.active = false
+        FG.evading = false
+        S.wasDead = true
+        return
+    end
+
+    local hp = entity.get_player_health(me) or 100
+    if S.wasDead then
+        S.wasDead = false
+        S.hp = hp
+    end
+    if hp < S.hp and UI.reactive:get() then
+        A.reactUntil = tc + UI.reactHold:get()
+    end
+    S.hp = hp
+
+    if UI.killOn:get() and kbOn(UI.killKey) then
+        if not K.killed then
+            K.killed = true
+            stopOff()
+            resetAAState()
+            pcall(plist.reset_all)
+            pcall(rage.reset)
+            RG.md = nil
+            RG.hc = nil
+            FB.baim = false
+            FB.safe = false
+            S.aaWas = false
+        end
+        return
+    end
+    K.killed = false
+
+    local eye = eyePos()
+    refreshNm(tc)
+
+    local evading = safe("fire", fireGuard, tc) or false
+    local uw = safe("wallbang", ultraWallbang, tc, eye) or false
+    local lethal = safe("stop", stopLogic, tc, eye, uw, evading) or false
+
+    local fh = UI.fhOn:get() and kbOn(UI.fhKey)
+    local md, hc = nil, nil
+    if fh or lethal then md, hc = 1, 1 end
+    if uw then
+        md = md or UI.uwMin:get()
+        hc = math.min(hc or 100, UI.uwHC:get())
+    end
+    if UI.jsOn:get() and isScout() and not movement.is_grounded(me) then
+        hc = math.min(hc or 100, UI.jsHC:get())
+    end
+    if UI.mdOn:get() and kbOn(UI.mdKey) then md = md or UI.mdVal:get() end
+    local sr = safe("smart", K.smartRage, eye)
+    if sr then
+        if sr.md then md = md or sr.md end
+        if sr.hc then hc = hc and math.min(hc, sr.hc) or sr.hc end
+    end
+    applyRage(md, hc)
+    safe("force", applyForce)
+    safe("priority", updatePriority, tc)
+    safe("hitsound", syncHitsound)
+    safe("peek", peekAssist)
+    safe("xmods", K.xTick, tc, now, eye, me)
+
+    if UI.autoDt:get() and kbOn(UI.autoDtKey) and eye then
+        local t = rage.get_target()
+        if t and t.player and alive(t.player) then
+            local ep = entity.get_player_position(t.player)
+            if ep and clear(eye, ep, t.player)
+                and rage.is_double_tap_charged()
+                and not rage.is_double_tap_active()
+                and not rage.is_double_tap_shifting()
+                and tc - ADT.last >= UI.autoDtGap:get() then
+                ADT.last = tc
+                pcall(rage.shift_ticks, 14, true)
+                aa.unchoke()
+            end
+        end
+    end
+
+    if UI.peekUnchoke:get() and eye and tc % 2 == 0 then
+        local t = rage.get_target()
+        if t and t.player and alive(t.player) then
+            local ep = entity.get_player_position(t.player)
+            if ep and clear(eye, ep, t.player) and aa.is_fake_lag_choking() then
+                pcall(aa.unchoke)
+            end
+        end
+    end
+
+    if UI.aaOn:get() then
+        safe("threat", updateThreat, tc)
+        local plan = safe("plan", planAA, tc, now)
+        if plan then
+            safe("xplan", K.xPlanMod, plan, tc, now)
+            safe("aa", applyAA, plan)
+        end
+        S.aaWas = true
+    elseif S.aaWas then
+        resetAAState()
+        S.aaWas = false
+        A.ovr = false
+        A.def = false
+        T.on = false
+        GH.on = false
+        PN.active = false
+        A.owner = "AA"
+    end
+
+    local useRes = UI.resOn:get()
+    local hb = UI.scanHB:get()
+    if (S.fhWas and not fh) or (S.hbWas and not hb) or (S.resWas and not useRes) then
+        plist.reset_all()
+    end
+    S.fhWas = fh
+    S.hbWas = hb
+    S.resWas = useRes
+
+    if useRes or fh or hb then
+        for _, p in ipairs(getEnemies()) do
+            if alive(p) and not K.lodSkip(p, eye, tc, fh) then safe("resolver", resolveEnemy, p, tc, eye, useRes, fh or K.xAutoFh(p)) end
+        end
+    end
+end)
+
+local function slotFromEvent(e)
+    if not e then return nil end
+    if type(e.target) == "number" then return e.target end
+    if e.player ~= nil then return entity.get_player_slot(e.player) end
+    return nil
+end
+
+client.set_event_callback("aim_fire", function(e)
+    local tc = globals.tickcount()
+    if S.stopped and tc >= S.holdTo and not UW.active then stopOff() end
+    if UI.hsOn:get() and not rage.is_double_tap_active() and not rage.is_double_tap_shifting() then
+        pcall(rage.shift_ticks, UI.hsTicks:get(), false)
+        pcall(aa.unchoke)
+    end
+    if UI.peekOn:get() and PK.origin then PK.ret = true end
+    if UI.shotFlip:get() then A.flipInv = true end
+    local slot = slotFromEvent(e)
+    local st = slot ~= nil and R[slot] or nil
+    if st and e and e.id ~= nil then
+        st.fired[e.id] = { off = st.lastOff, state = st.lastState, reason = st.reason, par = tc % 2 }
+        st.firedN = st.firedN + 1
+        if st.firedN > 24 then
+            st.fired = {}
+            st.firedN = 0
+        end
+    end
+end)
+
+client.set_event_callback("aim_hit", function(e)
+    onHit()
+    local slot = slotFromEvent(e)
+    local st = slot ~= nil and R[slot] or nil
+    if st then
+        local rec = e and e.id ~= nil and st.fired[e.id] or nil
+        local off = rec and rec.off or st.lastOff
+        local state = rec and rec.state or st.lastState
+        st.miss = 0
+        st.bad = {}
+        st.lastHit = off
+        st.mem[state] = off
+        st.memN[state] = (st.memN[state] or 0) + 1
+        if UI.learn:get() then
+            bump(st.stat, bucket(off), true)
+            if rec then
+                local g = groupOf(rec.reason)
+                bump(st.rstat, g, true)
+                bump(GR, g, true)
+            end
+        end
+        if rec and rec.par ~= nil then st.par[rec.par] = off end
+        K.v5Hit(st, off, state)
+        if UI.logOn:get() then
+            pcall(client.log, string.format("[gpt.win] HIT slot %s %s dmg %s | %s %d", tostring(slot), tostring(e and e.hitbox), tostring(e and e.damage), tostring(rec and rec.reason or st.reason), math.floor(off + 0.5)))
+        end
+        if rec then st.fired[e.id] = nil end
+    end
+end)
+
+client.set_event_callback("aim_miss", function(e)
+    local slot = slotFromEvent(e)
+    local st = slot ~= nil and R[slot] or nil
+    if st then K.v5Miss(st, e) end
+    if st and (e.reason == nil or e.reason == "resolver") then
+        local rec = e.id ~= nil and st.fired[e.id] or nil
+        local off = rec and rec.off or st.lastOff
+        local state = rec and rec.state or st.lastState
+        st.miss = st.miss + 1
+        st.stage = (st.stage % #BRUTE) + 1
+        st.lastMiss = off
+        pushBad(st, off, globals.tickcount())
+        if st.mem[state] ~= nil and math.abs(st.mem[state] - off) < 8 then
+            st.mem[state] = nil
+            st.memN[state] = 0
+        end
+        if UI.learn:get() then
+            bump(st.stat, bucket(off), false)
+            if rec then
+                local g = groupOf(rec.reason)
+                bump(st.rstat, g, false)
+                bump(GR, g, false)
+            end
+        end
+        if rec and rec.par ~= nil and st.par[rec.par] ~= nil and math.abs(st.par[rec.par] - off) < 8 then
+            st.par[rec.par] = nil
+        end
+        if UI.logOn:get() then
+            pcall(client.log, string.format("[gpt.win] MISS slot %s %s | %s %d | miss %d", tostring(slot), tostring(e and e.reason), tostring(rec and rec.reason or st.reason), math.floor(off + 0.5), st.miss))
+        end
+        if rec then st.fired[e.id] = nil end
+    end
+end)
+
+client.set_event_callback("round_start", function(_)
+    saveLearn()
+    for k in pairs(R) do
+        local st = R[k]
+        st.miss = 0
+        st.stage = 1
+        st.bad = {}
+        st.fired = {}
+        st.firedN = 0
+        st.mem = {}
+        st.memN = {}
+        st.lastMiss = nil
+        st.hist = {}
+        K.v5Round(st)
+    end
+    IQ.target = nil
+    UW.target = nil
+    UW.holdTo = -100
+    PK.ret = false
+    FG.dirty = true
+    FS.yaw = nil
+    plist.reset_all()
+end)
+
+client.set_event_callback("aim_hit", function(e)
+    K.stat.hits = K.stat.hits + 1
+    K.round.h = K.round.h + 1
+    K.tunerRecord(true)
+    local box = tostring((e and e.hitbox) or "?")
+    K.stat.byBox[box] = (K.stat.byBox[box] or 0) + 1
+    K.bumpEnemy(slotFromEvent(e), true)
+    if UI.logHud:get() then
+        local slot = slotFromEvent(e)
+        K.pushLog(string.format("HIT %s %s %s", K.slotName(slot), tostring(e and e.hitbox or "?"), tostring(e and e.damage or "?")), 120, 255, 160)
+    end
+end)
+
+client.set_event_callback("aim_miss", function(e)
+    K.stat.misses = K.stat.misses + 1
+    K.round.m = K.round.m + 1
+    K.bumpEnemy(slotFromEvent(e), false)
+    local r = tostring((e and e.reason) or "unknown")
+    K.stat.byMiss[r] = (K.stat.byMiss[r] or 0) + 1
+    if r == "resolver" then K.tunerRecord(false) end
+    if UI.logHud:get() then
+        local slot = slotFromEvent(e)
+        K.pushLog(string.format("MISS %s %s", K.slotName(slot), r), 255, 110, 130)
+    end
+end)
+
+client.set_event_callback("round_start", function(_)
+    local r = K.round
+    if UI.roundNote:get() and r.h + r.m > 0 then
+        pcall(client.notify, "gpt.win", string.format("Last round: %d hit / %d miss", r.h, r.m), 2.5, false)
+    end
+    r.h = 0
+    r.m = 0
+end)
+
+K.x = { shotAt = -100, burstAt = -100, pulseAt = 0, threatWas = false, marks = {}, afh = {}, spreadStreak = 0 }
+K.r6Cal = {}
+
+K.xMark = function(name)
+    K.x.marks[name] = globals.curtime()
+end
+
+K.xTags = function(now)
+    local out = ""
+    for k, t in pairs(K.x.marks) do
+        if now - t < 0.6 then out = out .. "[" .. k .. "] " end
+    end
+    return out
+end
+
+K.xTick = function(tc, now, eye, me)
+    local X = K.x
+    local hrp = rootPart()
+    local charged = rage.is_double_tap_charged()
+
+    if UI.xBurst:get() then
+        if T.on and not X.threatWas and charged and now - X.burstAt >= UI.xBurstCd:get() then
+            X.burstAt = now
+            pcall(rage.shift_ticks, 14)
+            pcall(aa.unchoke)
+            K.xMark("BURST")
+        end
+    end
+    X.threatWas = T.on
+
+    if UI.xPulse:get() and not T.on and charged and not rage.is_double_tap_shifting() then
+        if now - X.pulseAt >= UI.xPulseInt:get() then
+            X.pulseAt = now
+            pcall(rage.shift_ticks, 8)
+            pcall(aa.unchoke)
+            K.xMark("PULSE")
+        end
+    end
+
+    if UI.xAir:get() and hrp and eye and not movement.is_grounded(me) then
+        local t = K.sorted(eye)[1]
+        if t and alive(t) then
+            local ep = entity.get_player_position(t)
+            if ep and clear(eye, ep, t) then
+                zeroVel()
+                K.xMark("AIR")
+            end
+        end
+    end
+
+    if UI.xSpread:get() and X.spreadStreak >= 3 then
+        S.holdTo = math.max(S.holdTo, tc + UI.xSpreadHold:get())
+        X.spreadStreak = 0
+        K.xMark("SPREAD")
+    end
+
+    if UI.xStrafe:get() and hrp and tc % UI.xStrafeInt:get() == 0 and not S.stopped and not FG.evading then
+        local v = hrp.AssemblyLinearVelocity
+        local flat = Vector3.new(v.X, 0, v.Z)
+        if flat.Magnitude > 10 then
+            local a = (math.random() * 2 - 1) * UI.xStrafeAmp:get()
+            local nv = K.rotY(flat, a)
+            pcall(function() hrp.AssemblyLinearVelocity = Vector3.new(nv.X, v.Y, nv.Z) end)
+            K.xMark("STRAFE")
+        end
+    end
+
+    local danger = T.on or PN.active
+    if hrp and eye and danger and not S.stopped and not FG.evading then
+        local near = nil
+        local npos = nil
+        if UI.xJiggle:get() or (UI.xRetreat:get() and S.hp <= UI.xRetreatHp:get()) then
+            near = K.sorted(eye)[1]
+            npos = near and entity.get_player_position(near)
+        end
+        if npos then
+            local pos = hrp.Position
+            local to = Vector3.new(npos.X - pos.X, 0, npos.Z - pos.Z)
+            if UI.xRetreat:get() and S.hp <= UI.xRetreatHp:get() and to.Magnitude > 0.1 and to.Magnitude < 220 then
+                local dir = K.escape(pos, (to * -1).Unit)
+                local sp = UI.xRetreatSpeed:get()
+                pcall(function()
+                    local v = hrp.AssemblyLinearVelocity
+                    hrp.AssemblyLinearVelocity = Vector3.new(dir.X * sp, v.Y, dir.Z * sp)
+                end)
+                K.xMark("RETREAT")
+            elseif UI.xJiggle:get() and to.Magnitude > 1 then
+                local side = Vector3.new(to.Z, 0, -to.X).Unit
+                local phase = math.floor(tc / UI.xJiggleInt:get()) % 2
+                local dir = (phase == 0) and side or (side * -1)
+                local sp = UI.xJiggleSpeed:get()
+                pcall(function()
+                    local v = hrp.AssemblyLinearVelocity
+                    hrp.AssemblyLinearVelocity = Vector3.new(dir.X * sp, v.Y, dir.Z * sp)
+                end)
+                K.xMark("JIGGLE")
+            end
+        end
+    end
+end
+
+K.xPlanMod = function(P, tc, now)
+    if UI.xRecharge:get() then
+        local ch = rage.get_double_tap_charge() or 14
+        if ch < 14 and not T.on and not A.def then
+            P.lagLimit = math.min(P.lagLimit, UI.xRechargeLag:get())
+            K.xMark("RECHG")
+        end
+    end
+    if UI.xShotPitch:get() and tc - K.x.shotAt <= UI.xShotTicks:get() then
+        P.pitch = (tc % 2 == 0) and "Up" or "Down"
+    end
+    if UI.xOverload:get() and tc % UI.xOverEvery:get() == 0 then
+        P.limit = math.random(58, 86)
+    end
+    if UI.xShield:get() and (T.on or PN.active) then
+        local amp = UI.xShieldAmp:get()
+        P.yaw = P.yaw + ((tc % 2 == 0) and amp or -amp)
+        K.xMark("SHIELD")
+    end
+end
+
+K.xAutoFh = function(p)
+    if not UI.xAutoFh:get() then return false end
+    local slot = entity.get_player_slot(p) or p
+    local st = R[slot]
+    local on = false
+    if st and st.miss >= UI.xAutoFhMiss:get() then
+        local hp = entity.get_player_health(p) or 100
+        on = hp <= UI.xAutoFhHp:get()
+    end
+    K.x.afh[slot] = on
+    if on then K.xMark("AUTOFH") end
+    return on
+end
+
+K.xFhAngle = function(st)
+    if st and UI.xAutoFh:get() and st.miss >= UI.xAutoFhMiss:get() then
+        local seq = { 180, 120, -120, 90, -90, 60, -60, 0 }
+        return seq[(st.miss % #seq) + 1]
+    end
+    return UI.fhAngle:get()
+end
+
+K.r6State = function(st)
+    local W = st.v6
+    if not W then
+        W = {
+            fired = {}, firedN = 0, ring = {}, ringTick = -1, bias = 0, biasN = 0,
+            shotAt = -100, s0 = 0, flipYes = 0, flipNo = 0, flipOpen = false,
+            hb = {}, hbSet = "all", fam = {}, lastAnim = 0,
+            lastPos = nil, still = 0, choke = 0,
+        }
+        st.v6 = W
+    end
+    return W
+end
+
+K.r6Median = function(W, tc, animOff)
+    if W.ringTick ~= tc then
+        W.ringTick = tc
+        local r = W.ring
+        r[#r + 1] = animOff
+        local n = UI.r6Win:get()
+        while #r > n do table.remove(r, 1) end
+    end
+    if #W.ring < 3 then return nil end
+    local tmp = {}
+    for i = 1, #W.ring do tmp[i] = W.ring[i] end
+    table.sort(tmp)
+    return tmp[math.floor((#tmp + 1) / 2)]
+end
+
+K.r6Enhance = function(list, st, p, tc, now, vis, animOff, inf, speed, stateKey, profile)
+    if profile or not UI.r6On:get() then return list end
+    local W = K.r6State(st)
+    local learn = UI.learn:get()
+    local rate = UI.learnRate:get() / 50
+    local w6 = UI.r6Weight:get() / 100
+    local span = UI.banTime:get() * 64
+
+    local function add(off, reason, base)
+        if type(off) ~= "number" then return end
+        off = clampN(norm(off), -86, 86)
+        local c = { off = off, reason = reason, score = base * w6, sup = 0 }
+        if learn then
+            local g = groupOf(reason)
+            local gp = globalPrior(g)
+            local rs = st.rstat[g]
+            local rp = gp
+            if rs then rp = (rs.h + 4 * gp) / (rs.h + rs.m + 4) end
+            c.score = c.score + (rp - 0.5) * 60 * rate
+        end
+        if isBad(st, c.off, tc, span) then c.score = c.score - 70 end
+        for _, e in ipairs(list) do
+            if math.abs(e.off - off) < 3 then
+                if c.score > e.score then
+                    e.score = c.score
+                    e.reason = reason
+                end
+                return
+            end
+        end
+        list[#list + 1] = c
+    end
+
+    local med = K.r6Median(W, tc, animOff)
+    if UI.r6Med:get() and med and math.abs(med) >= 10 then
+        add(med, "med", 66)
+    end
+
+    if UI.r6Bias:get() and W.biasN >= 2 and math.abs(W.bias) >= 4 then
+        add(animOff + W.bias, "bias", 68 + math.min(W.biasN, 6) * 2)
+    end
+
+    if UI.r6Flip:get() then
+        if W.flipOpen then
+            local cur = v5Sign(animOff)
+            if cur ~= 0 and W.s0 ~= 0 and cur ~= W.s0 then
+                W.flipYes = W.flipYes + 1
+                W.flipOpen = false
+            elseif tc - W.shotAt >= 12 then
+                W.flipNo = W.flipNo + 1
+                W.flipOpen = false
+            end
+        end
+        local tot = W.flipYes + W.flipNo
+        if tot >= 3 and W.flipYes / tot >= 0.6 and tc - W.shotAt <= 3 and st.lastOff ~= nil then
+            add(-st.lastOff, "flipshot", 92)
+        end
+    end
+
+    if UI.r6Choke:get() then
+        local pos = entity.get_player_position(p)
+        if pos and W.lastPos then
+            local d = (pos - W.lastPos).Magnitude
+            if d < 0.02 and speed > 5 then
+                W.still = W.still + 1
+            else
+                if W.still >= 2 then W.choke = math.min(1, W.choke + 0.3) end
+                W.still = 0
+            end
+            W.choke = W.choke * 0.98
+        end
+        W.lastPos = pos
+        if W.choke > 0.5 then
+            for _, c in ipairs(list) do
+                if c.reason == "anim" then
+                    c.score = c.score - 8
+                elseif c.reason == "med" then
+                    c.score = c.score + 8
+                end
+            end
+        end
+    end
+
+    if UI.r6State:get() and learn then
+        local row = W.fam[stateKey]
+        if row then
+            for _, c in ipairs(list) do
+                local s = row[v5Family(c.reason)]
+                if s and s.h + s.m >= 2 then
+                    c.score = c.score + ((s.h + 1) / (s.h + s.m + 2) - 0.5) * 40 * rate
+                end
+            end
+        end
+    end
+
+    if UI.r6Duck:get() and stateKey == "Duck" then
+        for _, c in ipairs(list) do
+            if math.abs(c.off) > 60 then c.score = c.score - 12 end
+        end
+    end
+
+    W.lastAnim = animOff
+    table.sort(list, function(a, b) return a.score > b.score end)
+    return list
+end
+
+K.r6Hitbox = function(st, p, profile)
+    if not UI.r6On:get() or not UI.r6Hb:get() or profile or st.hbFb then return end
+    local W = K.r6State(st)
+    local need = UI.r6Hbmin:get()
+    local hd = W.hb.head
+    local bh, bm = 0, 0
+    for _, k in ipairs({ "chest", "pelvis" }) do
+        local s = W.hb[k]
+        if s then
+            bh = bh + s.h
+            bm = bm + s.m
+        end
+    end
+    local want = "all"
+    if hd and hd.h + hd.m >= need then
+        local hr = hd.h / (hd.h + hd.m)
+        local br = (bh + bm) > 0 and (bh / (bh + bm)) or 0.5
+        if hr < 0.2 and br >= 0.4 then want = "body" end
+    end
+    if want == "body" and globals.tickcount() % 8 == 0 then
+        pcall(plist.set, p, "Override hitboxes", { "chest", "pelvis" })
+    end
+    if want ~= W.hbSet then
+        W.hbSet = want
+        if want == "body" then
+            pcall(plist.set, p, "Override hitboxes", { "chest", "pelvis" })
+        else
+            pcall(plist.set, p, "Override hitboxes", { "head", "chest", "pelvis" })
+        end
+    end
+end
+
+K.r6Calib = function(st, conf)
+    if not UI.r6On:get() or not UI.r6Calib:get() then return conf end
+    local bin = math.min(4, math.floor(conf / 20))
+    local c = K.r6Cal[bin]
+    if c and c.h + c.m >= 6 then
+        local pr = (c.h + 1) / (c.h + c.m + 2) * 100
+        return conf * 0.5 + pr * 0.5
+    end
+    return conf
+end
+
+K.r6Outcome = function(st, W, rec, e, hit)
+    local hbn = e and e.hitbox and string.lower(tostring(e.hitbox)) or nil
+    if hbn then
+        local s = W.hb[hbn]
+        if not s then
+            s = { h = 0, m = 0 }
+            W.hb[hbn] = s
+        end
+        if hit then s.h = s.h + 1 else s.m = s.m + 1 end
+    end
+    if not rec then return end
+    if hit and rec.off ~= nil then
+        local err = rec.off - rec.anim
+        if math.abs(err) <= 40 then
+            W.bias = W.bias * 0.7 + err * 0.3
+            W.biasN = W.biasN + 1
+        end
+    end
+    if hit or e.reason == nil or e.reason == "resolver" or e.reason == "spread" then
+        local fam = v5Family(rec.reason)
+        local row = W.fam[rec.state]
+        if not row then
+            row = {}
+            W.fam[rec.state] = row
+        end
+        local s = row[fam]
+        if not s then
+            s = { h = 0, m = 0 }
+            row[fam] = s
+        end
+        if hit then s.h = s.h + 1 else s.m = s.m + 1 end
+        local bin = math.min(4, math.floor((rec.conf or 0) / 20))
+        if e.reason == "spread" then bin = nil end
+        if bin then
+            local c = K.r6Cal[bin]
+            if not c then
+                c = { h = 0, m = 0 }
+                K.r6Cal[bin] = c
+            end
+            if hit then c.h = c.h + 1 else c.m = c.m + 1 end
+        end
+    end
+    if e.id ~= nil then W.fired[e.id] = nil end
+end
+
+client.set_event_callback("aim_fire", function(e)
+    local tc = globals.tickcount()
+    K.x.shotAt = tc
+    local slot = slotFromEvent(e)
+    local st = slot ~= nil and R[slot] or nil
+    if not st then return end
+    local W = K.r6State(st)
+    W.shotAt = tc
+    W.s0 = v5Sign(W.lastAnim or 0)
+    W.flipOpen = true
+    if e and e.id ~= nil then
+        W.fired[e.id] = { anim = W.lastAnim or 0, off = st.lastOff, reason = st.reason, state = st.lastState, conf = st.conf }
+        W.firedN = W.firedN + 1
+        if W.firedN > 24 then
+            W.fired = {}
+            W.firedN = 0
+        end
+    end
+end)
+
+client.set_event_callback("aim_hit", function(e)
+    K.x.spreadStreak = 0
+    local slot = slotFromEvent(e)
+    local st = slot ~= nil and R[slot] or nil
+    if not st then return end
+    local W = K.r6State(st)
+    local rec = e and e.id ~= nil and W.fired[e.id] or nil
+    K.r6Outcome(st, W, rec, e or {}, true)
+end)
+
+client.set_event_callback("aim_miss", function(e)
+    if e and e.reason == "spread" then
+        K.x.spreadStreak = K.x.spreadStreak + 1
+    else
+        K.x.spreadStreak = 0
+    end
+    local slot = slotFromEvent(e)
+    local st = slot ~= nil and R[slot] or nil
+    if not st then return end
+    local W = K.r6State(st)
+    local rec = e and e.id ~= nil and W.fired[e.id] or nil
+    K.r6Outcome(st, W, rec, e or {}, false)
+end)
+
+client.set_event_callback("round_start", function(_)
+    for _, st in pairs(R) do
+        local W = st.v6
+        if W then
+            W.bias = W.bias * 0.5
+            W.flipOpen = false
+            W.ring = {}
+            W.fired = {}
+            W.firedN = 0
+            W.lastPos = nil
+            W.still = 0
+            W.choke = 0
+        end
+    end
+    K.x.threatWas = false
+    K.x.spreadStreak = 0
+end)
+
+local function hudText(slot)
+    local t = HT[slot]
+    if not t then
+        t = Drawing.new("Text")
+        t.Size = 12
+        t.Center = true
+        t.Outline = true
+        t.OutlineColor = Color3.fromRGB(0, 0, 0)
+        t.Color = Color3.fromRGB(255, 105, 180)
+        t.Visible = false
+        HT[slot] = t
+    end
+    return t
+end
+
+local kbBg = Drawing.new("Square")
+kbBg.Color = Color3.fromRGB(20, 20, 25)
+kbBg.Filled = true
+kbBg.Rounding = 6
+kbBg.Transparency = 0.6
+kbBg.Visible = false
+
+local kbText = Drawing.new("Text")
+kbText.Size = 12
+kbText.Color = Color3.fromRGB(255, 255, 255)
+kbText.Outline = true
+kbText.OutlineColor = Color3.fromRGB(0, 0, 0)
+kbText.Visible = false
+
+local pfText = Drawing.new("Text")
+pfText.Size = 12
+pfText.Color = Color3.fromRGB(170, 255, 200)
+pfText.Outline = true
+pfText.OutlineColor = Color3.fromRGB(0, 0, 0)
+pfText.Visible = false
+pfText.Position = Vector2.new(12, 190)
+
+client.set_event_callback("paint", function(_)
+    local vis = UI.wmOn:get()
+    wmBg.Visible = vis
+    wmText.Visible = vis
+    if vis then
+        local ping = math.floor((client.latency() or 0) * 1000)
+        wmText.Text = string.format("femboy gpt win 🖤 | %dms", ping)
+        pcall(function()
+            local m = render.measure_text(wmText.Text, 11)
+            wmBg.Size = Vector2.new(m.X + 16, 18)
+        end)
+    end
+
+    if H.img then
+        local dur = UI.hitDur:get()
+        local alpha = clampN(1 - (globals.curtime() - H.t) / dur, 0, 1)
+        local img = H.img
+        if alpha <= 0 then
+            pcall(function() img:Remove() end)
+            H.img = nil
+        else
+            pcall(function() img.Transparency = alpha end)
+        end
+    end
+
+    for _, t in pairs(HT) do t.Visible = false end
+    for _, t in pairs(K.ht2) do t.Visible = false end
+    if UI.resHud:get() and UI.resOn:get() and alive(lp()) then
+        for _, p in ipairs(getEnemies()) do
+            if alive(p) then
+                local slot = entity.get_player_slot(p) or p
+                local st = R[slot]
+                local hp = entity.get_player_hitbox_position(p, "head")
+                if st and hp then
+                    local x, y, on = render.world_to_screen(hp + Vector3.new(0, 1.6, 0))
+                    if on then
+                        local t = hudText(slot)
+                        local tag = (st.v5 and UI.v5On:get()) and st.v5.tag or st.reason
+                        t.Text = string.format("%s %+d° %d%% m%d %s", tag, math.floor(st.lastOff + 0.5), math.floor(st.conf + 0.5), st.miss, st.class)
+                        t.Position = Vector2.new(x, y)
+                        t.Visible = true
+                        if UI.dbgOn:get() and st.dbg then
+                            local d2 = K.hudText2(slot)
+                            d2.Text = table.concat(st.dbg, "\n")
+                            d2.Position = Vector2.new(x, y + 14)
+                            d2.Visible = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if UI.kbOn:get() and alive(lp()) then
+        local lines = {}
+        if UI.uwOn:get() and kbOn(UI.uwKey) then lines[#lines + 1] = "Ultra Wallbang" end
+        if UI.fbOn:get() and kbOn(UI.fbKey) then lines[#lines + 1] = "Force Body Aim" end
+        if UI.fsafeOn:get() and kbOn(UI.fsafeKey) then lines[#lines + 1] = "Force Safe Point" end
+        if UI.mdOn:get() and kbOn(UI.mdKey) then lines[#lines + 1] = "Min Damage: " .. tostring(UI.mdVal:get()) end
+        if UI.fhOn:get() and kbOn(UI.fhKey) then lines[#lines + 1] = "Force Hit" end
+        if UI.autoDt:get() and kbOn(UI.autoDtKey) then lines[#lines + 1] = "Auto DoubleTap" end
+        if UI.fsOn:get() and kbOn(UI.fsKey) then lines[#lines + 1] = "Freestanding" end
+        if A.manual then lines[#lines + 1] = "Manual: " .. A.manual end
+        if UI.dtdOn:get() and kbOn(UI.dtdKey) then lines[#lines + 1] = "Defensive DT" end
+        if UI.antiMiss:get() and kbOn(UI.antiMissKey) then lines[#lines + 1] = "Anti-Miss" end
+        if GH.on then lines[#lines + 1] = "Ghost Mode" end
+        if PK.origin then lines[#lines + 1] = "Auto Peek" end
+        if #lines > 0 then
+            local txt = "Binds\n" .. table.concat(lines, "\n")
+            kbText.Text = txt
+            local m = render.measure_text(txt, 12)
+            local x = sw - m.X - 40
+            kbBg.Position = Vector2.new(x - 8, 300)
+            kbBg.Size = Vector2.new(m.X + 20, 14 * (#lines + 1) + 12)
+            kbText.Position = Vector2.new(x, 306)
+            kbBg.Visible = true
+            kbText.Visible = true
+        else
+            kbBg.Visible = false
+            kbText.Visible = false
+        end
+    else
+        kbBg.Visible = false
+        kbText.Visible = false
+    end
+
+    safe("stats", K.draw)
+
+    if UI.perfOn:get() then
+        local total = 0
+        local rows = {}
+        for k, v in pairs(PF.t) do
+            total = total + v
+            rows[#rows + 1] = { k, v }
+        end
+        table.sort(rows, function(a, b) return a[2] > b[2] end)
+        local txt = string.format("tick %.2fms | errors %d", total, ERR.count)
+        for i = 1, math.min(4, #rows) do
+            txt = txt .. string.format("\n%s %.2fms", rows[i][1], rows[i][2])
+        end
+        pfText.Text = txt
+        pfText.Visible = true
+    else
+        pfText.Visible = false
+    end
+
+    if UI.indOn:get() and alive(lp()) then
+        local ch = rage.get_double_tap_charge() or 0
+        local txt = ""
+        if ch >= 14 then txt = txt .. "[DT READY]\n" else txt = txt .. string.format("[DT %d/14]\n", ch) end
+        local line = "[" .. A.owner .. "] "
+        if T.on then line = line .. "[THREAT] " end
+        if A.def then line = line .. "[DEF] " end
+        if S.stopped then line = line .. "[STOP] " end
+        if UW.active then line = line .. "[WB] " end
+        if FG.evading then line = line .. "[FIRE] " end
+        if globals.curtime() < K.fire.boost then line = line .. "[BURN] " end
+        if K.tune.level > 0 then line = line .. "[TUNE" .. K.tune.level .. "] " end
+        if S.hp <= UI.survHp:get() and UI.survOn:get() then line = line .. "[SURV] " end
+        if GH.on then line = line .. "[GHOST] " end
+        line = line .. K.xTags(globals.curtime())
+        txt = txt .. line
+
+        indText.Text = txt
+        indBg.Visible = true
+        indText.Visible = true
+        local m = render.measure_text(txt, 13)
+        local lines = 1
+        for _ in string.gmatch(txt, "\n") do lines = lines + 1 end
+        indBg.Size = Vector2.new(math.max(130, m.X + 20), 14 * lines + 20)
+    else
+        indBg.Visible = false
+        indText.Visible = false
+    end
+end)
+
+client.set_event_callback("shutdown", function()
+    stopOff()
+    pcall(aa.reset)
+    pcall(rage.reset)
+    pcall(plist.reset_all)
+    pcall(clantag.reset)
+    pcall(sounds.reset_hitsound)
+    pcall(database.write, "gptwin_auto", { on = UI.autoCfg:get() and true or false })
+    if UI.autoCfg:get() then pcall(saveCfg) end
+    saveLearn()
+    if H.img then
+        local img = H.img
+        pcall(function() img:Remove() end)
+        H.img = nil
+    end
+    for _, t in pairs(HT) do pcall(function() t:Remove() end) end
+    HT = {}
+    if wmBg then wmBg:Remove() end
+    if wmText then wmText:Remove() end
+    if I.text then I.text:Remove(); I.text = nil end
+    if I.bg then I.bg:Remove(); I.bg = nil end
+    if indBg then indBg:Remove() end
+    if indText then indText:Remove() end
+    kbBg:Remove()
+    kbText:Remove()
+    pfText:Remove()
+    pcall(function() K.statBg:Remove() end)
+    pcall(function() K.statText:Remove() end)
+    for _, t in ipairs(K.logText) do pcall(function() t:Remove() end) end
+    for _, t in pairs(K.ht2) do pcall(function() t:Remove() end) end
+    K.ht2 = {}
+end)
+
+do
+    local okA, flag = pcall(database.read, "gptwin_auto")
+    if okA and type(flag) == "table" and flag.on == true then
+        pcall(UI.autoCfg.set, UI.autoCfg, true, true)
+        pcall(loadCfg)
+    end
+end
+
+pcall(K.selfTest)
+print("[gpt.win] Loaded v8 (Resolver v6 + Exploits+ + Resolver v5.1 + Desync Engine + Smart Rage + Statistics + Anti-Fire v2 + Auto Tuner)")
